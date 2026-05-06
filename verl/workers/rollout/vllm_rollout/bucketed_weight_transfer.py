@@ -236,6 +236,10 @@ class BucketedWeightReceiver:
             self._init_socket()
             self._init_buffer()
 
+            # Defragment GPU memory before weight transfer to prevent OOM
+            # on large tensors (e.g. 742 MiB embedding) after many steps
+            get_torch_device().empty_cache()
+
             # receive bucket and update weights
             while True:
                 metadata = self.socket.recv_pyobj()

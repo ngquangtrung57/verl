@@ -101,9 +101,7 @@ class ServerAdapter(BaseRollout):
         if self.use_shm:
             logger.warning(
                 "IPC is not supported on your devices. Falling back to shared memory for weight transfer, "
-                "which may cause performance degradation. If you are using Ascend NPUs, please ensure that "
-                "your software and CANN toolkit versions meet the requirements for IPC support. (Ascend HDK version "
-                ">= 25.3.rc1 and CANN toolkit version >= 8.3.RC1)"
+                "which may cause performance degradation."
             )
 
     async def _execute_method(
