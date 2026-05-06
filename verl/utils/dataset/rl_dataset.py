@@ -28,6 +28,7 @@ import numpy as np
 import torch
 from omegaconf import DictConfig, ListConfig
 from PIL import Image
+Image.MAX_IMAGE_PIXELS = None  # disable decompression bomb check for large dataset images
 from torch.utils.data import Dataset
 from transformers import PreTrainedTokenizer, ProcessorMixin
 
@@ -422,6 +423,23 @@ class RLHFDataset(Dataset):
             videos: List of videos, each video is a tuple of (video_tensor, video_metadata).
         """
         from qwen_vl_utils import process_vision_info
+
+        # Inject data.max_pixels into each image dict so qwen_vl_utils.fetch_image
+        # smart_resizes (it reads ele["max_pixels"] in vision_process.py:132). Without
+        # this, the fallback IMAGE_MAX_TOKEN_NUM*factor**2 (~16M px) lets large val
+        # figures pass through, producing prompts that exceed max_prompt_length and
+        # crash agent_loop._postprocess.torch.cat (e.g. MMMU row 77 → 4666 tokens).
+        max_pixels = None
+        if config is not None:
+            max_pixels = config.get("max_pixels", None)
+        if max_pixels is not None:
+            for msg in messages:
+                content = msg.get("content")
+                if not isinstance(content, list):
+                    continue
+                for item in content:
+                    if isinstance(item, dict) and item.get("type") == "image":
+                        item.setdefault("max_pixels", int(max_pixels))
 
         images, videos = process_vision_info(messages, image_patch_size=image_patch_size, return_video_metadata=True)
         return images, videos

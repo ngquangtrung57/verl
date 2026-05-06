@@ -272,6 +272,11 @@ class TaskRunner:
         # Used for multimodal LLM, could be None
         processor = hf_processor(local_path, trust_remote_code=trust_remote_code, use_fast=True)
 
+        if processor is not None and hasattr(processor, 'image_processor'):
+            max_pixels = config.data.get('max_pixels', None)
+            if max_pixels is not None:
+                processor.image_processor.max_pixels = int(max_pixels)
+
         resource_pool_manager = self.init_resource_pool_mgr(config)
 
         from verl.utils.dataset.rl_dataset import collate_fn
