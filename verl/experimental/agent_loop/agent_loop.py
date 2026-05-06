@@ -562,13 +562,30 @@ class AgentLoopWorker:
             batch.meta_info.get("global_steps", -1), index.tolist(), batch.meta_info.get("validate", False)
         )
 
+        # Exploration mode: the first k_explore of n_resp_per_prompt rollouts per prompt
+        # carry a marker consumed by the EntropyDropoutLP logits processor. Auto-disabled
+        # during validation.
+        validate = batch.meta_info.get("validate", False)
+        exploration_enabled = (
+            not validate
+            and getattr(config, "exploration", None) is not None
+            and config.exploration.enable
+            and config.exploration.k_explore > 0
+        )
+
         tasks = []
         for i in range(len(batch)):
             trace_this_sample = i in traced_indices
             kwargs = {k: v[i] for k, v in batch.non_tensor_batch.items()}
+            if exploration_enabled and trajectory_info[i]["rollout_n"] < config.exploration.k_explore:
+                per_rollout_params = dict(sampling_params)
+                existing = per_rollout_params.get("extra_args") or {}
+                per_rollout_params["extra_args"] = {**existing, "rvrl_exploration": True}
+            else:
+                per_rollout_params = sampling_params
             tasks.append(
                 asyncio.create_task(
-                    self._run_agent_loop(sampling_params, trajectory_info[i], trace=trace_this_sample, **kwargs)
+                    self._run_agent_loop(per_rollout_params, trajectory_info[i], trace=trace_this_sample, **kwargs)
                 )
             )
         outputs = await asyncio.gather(*tasks)
@@ -610,6 +627,11 @@ class AgentLoopWorker:
                 data_config=DictConfigWrap(self.config.data),
             )
             output: AgentLoopOutput = await agent_loop.run(sampling_params, **kwargs)
+            # Stamp rollout_n / sample_index so trainer can slice metrics by
+            # explore (rollout_n < k_explore) vs anchor bucket. Cheap and
+            # always-on; baseline runs simply ignore the keys.
+            output.extra_fields["__rollout_n__"] = int(trajectory["rollout_n"])
+            output.extra_fields["__sample_index__"] = int(trajectory["sample_index"])
             return await self._agent_loop_postprocess(output, trajectory["validate"], **kwargs)
 
     async def _agent_loop_postprocess(self, output, validate, **kwargs) -> _InternalAgentLoopOutput:
@@ -918,10 +940,13 @@ class AgentLoopWorker:
             non_tensor_batch.update(input_non_tensor_batch)
 
         # add reward_extra_info to non_tensor_batch
+        # Union over all samples (not just sample 0) — if the first sample's
+        # reward function errored and returned an empty dict, single-sample-key
+        # extraction would drop format/accuracy keys for the whole batch.
         reward_extra_infos = [input.extra_fields.get("reward_extra_info", {}) for input in inputs]
-        reward_extra_keys = list(reward_extra_infos[0].keys())
+        reward_extra_keys = sorted({k for info in reward_extra_infos for k in (info or {}).keys()})
         for key in reward_extra_keys:
-            non_tensor_batch[key] = np.array([info[key] for info in reward_extra_infos])
+            non_tensor_batch[key] = np.array([(info or {}).get(key, 0.0) for info in reward_extra_infos])
 
         # Add multi_modal_inputs to non_tensor_batch if any samples have them
         multi_modal_inputs_list = [input.multi_modal_inputs for input in inputs]

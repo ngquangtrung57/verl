@@ -176,6 +176,24 @@ class vLLMColocateWorkerExtension:
         # patch weight loader to support MoE model
         patch_vllm_moe_model_weight_loader(self.model_runner.model)
 
+    def collect_exploration_stats(self) -> dict:
+        """Snapshot and reset entropy-aware-exploration LP counters in this
+        worker subprocess. Counters live in module-level state inside the
+        worker process; the Ray actor cannot read them directly. This method
+        is invoked via ``engine.collective_rpc`` so the actor receives the
+        per-worker snapshots and aggregates them.
+
+        Safe to call when exploration is disabled (returns zero counters).
+        """
+        try:
+            from verl.workers.rollout.exploration.entropy_dropout_lp import (
+                flush_lp_counters,
+            )
+
+            return flush_lp_counters()
+        except Exception:
+            return {}
+
     def update_weights_from_ipc(self, peft_config: dict = None, base_sync_done=False, use_shm: bool = False):
         """Update the weights of the rollout model."""
         from vllm.platforms import current_platform
