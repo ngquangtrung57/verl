@@ -30,6 +30,7 @@ __all__ = [
     "TraceConfig",
     "ServerConfig",
     "PrometheusConfig",
+    "ExplorationConfig",
     "RolloutConfig",
     "CheckpointEngineConfig",
     "SkipConfig",
@@ -60,6 +61,42 @@ class SamplingConfig(BaseConfig):
     top_p: float = 1.0
     do_sample: bool = True
     n: int = 1
+
+
+@dataclass
+class ExplorationConfig(BaseConfig):
+    """Controlled-exploration config for entropy-aware token dropout at rollout.
+
+    When enabled, the first ``k_explore`` of ``rollout.n`` responses per prompt
+    use a logits processor that masks the top-1 token at trigger positions
+    (selected per ``trigger_mode``) with probability ``perturb_prob``. The
+    remaining rollouts are unperturbed anchors. When disabled (default),
+    rollout behavior is identical to baseline.
+
+    ``trigger_mode``:
+      - ``"high"`` (default): perturb where ``max_prob > top_prob_threshold``.
+        Tries to break the model out of high-confidence ruts. Empirically
+        produces uniform mild drag without right-tail discovery.
+      - ``"band"``: perturb where ``tau_low < max_prob < tau_high``. Targets
+        medium-confidence "decision points" where alternatives are
+        competitive — hypothesized to produce genuine creative paths.
+    """
+
+    enable: bool = False
+    k_explore: int = 4
+    # Trigger selector. "high" = original behavior; "band" = medium-confidence band.
+    trigger_mode: str = "high"
+    top_prob_threshold: float = 0.9       # used when trigger_mode == "high"
+    tau_low: float = 0.3                  # used when trigger_mode == "band" (lower edge)
+    tau_high: float = 0.7                 # used when trigger_mode == "band" (upper edge)
+    perturb_prob: float = 0.3
+    drop_top_k: int = 1
+    min_position: int = 8
+    max_perturbations_per_seq: int = 32
+    restrict_to_think_region: bool = True
+    think_open_token_id: int = 151667  # Qwen3-VL <think>
+    think_close_token_id: int = 151668  # Qwen3-VL </think>
+    seed: Optional[int] = None
 
 
 @dataclass
@@ -208,6 +245,8 @@ class RolloutConfig(BaseConfig):
 
     val_kwargs: SamplingConfig = field(default_factory=SamplingConfig)
 
+    exploration: ExplorationConfig = field(default_factory=ExplorationConfig)
+
     max_model_len: Optional[int] = None
     max_num_seqs: int = 1024
 
@@ -345,6 +384,37 @@ class RolloutConfig(BaseConfig):
                 "disaggregation",
                 DisaggregationConfig(**OmegaConf.to_container(self.disaggregation, resolve=True)),
             )
+
+        if self.exploration.enable:
+            if self.exploration.k_explore < 0:
+                raise ValueError("exploration.k_explore must be >= 0")
+            if self.exploration.k_explore > self.n:
+                raise ValueError(
+                    f"exploration.k_explore ({self.exploration.k_explore}) cannot exceed "
+                    f"rollout.n ({self.n})."
+                )
+            if not 0.0 <= self.exploration.perturb_prob <= 1.0:
+                raise ValueError("exploration.perturb_prob must be in [0, 1]")
+            if self.exploration.trigger_mode not in ("high", "band"):
+                raise ValueError(
+                    f"exploration.trigger_mode must be 'high' or 'band', "
+                    f"got {self.exploration.trigger_mode!r}"
+                )
+            if self.exploration.trigger_mode == "high":
+                if not 0.0 < self.exploration.top_prob_threshold < 1.0:
+                    raise ValueError(
+                        "exploration.top_prob_threshold must be in (0, 1) when trigger_mode='high'"
+                    )
+            else:  # "band"
+                if not 0.0 <= self.exploration.tau_low < self.exploration.tau_high <= 1.0:
+                    raise ValueError(
+                        "exploration.tau_low/tau_high must satisfy 0 <= tau_low < tau_high <= 1 "
+                        f"(got tau_low={self.exploration.tau_low}, tau_high={self.exploration.tau_high})"
+                    )
+            if self.exploration.drop_top_k < 1:
+                raise ValueError("exploration.drop_top_k must be >= 1")
+            if self.exploration.min_position < 0:
+                raise ValueError("exploration.min_position must be >= 0")
 
         if self.disaggregation.enabled and self.name != "sglang":
             raise ValueError(
