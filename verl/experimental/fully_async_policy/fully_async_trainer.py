@@ -755,3 +755,246 @@ class FullyAsyncTrainer(SeparateRayPPOTrainer):
             for key, value in batch.meta_info.items():
                 if key.startswith("fully_async") or key.startswith("timing_s"):
                     metrics[key] = value
+
+    def _fit_collect_metrics(self, batch):
+        """Extend base metric collection with rvrl/* exploration metrics.
+
+        Adds two classes of W&B keys (only when
+        ``actor_rollout_ref.rollout.exploration.enable`` is True):
+          * ``rvrl/lp_*``: LP-internal counters fetched from each vLLM server
+            via ``get_exploration_stats.remote()`` (averaged across servers).
+          * ``rvrl/score_*`` / ``rvrl/best_of_group_explore_share`` /
+            ``rvrl/response_length_*`` / ``rvrl/format_pass_*``:
+            trainer-side per-rollout-bucket slicing using ``__rollout_n__``
+            (explore: rollout_n < k_explore; anchor: >= k_explore).
+
+        Failures in either path are logged and swallowed -- never crash the
+        trainer over a missing metric.
+        """
+        super()._fit_collect_metrics(batch)
+        try:
+            exploration_cfg = getattr(self.config.actor_rollout_ref.rollout, "exploration", None)
+            # Hydra may surface 'true'/'True' as string for some structured-config
+            # paths, or the field may have been stored as a OmegaConf node that
+            # bool() doesn't resolve to Python True. Coerce defensively.
+            enable_raw = getattr(exploration_cfg, "enable", None) if exploration_cfg is not None else None
+            if isinstance(enable_raw, str):
+                enable = enable_raw.lower() in ("true", "1", "yes")
+            else:
+                enable = bool(enable_raw) if enable_raw is not None else False
+            if exploration_cfg is None or not enable:
+                # One-time debug to surface the actual gate state in stdout if
+                # nothing ever appears in W&B.
+                if not getattr(self, "_rvrl_gate_logged", False):
+                    print(
+                        f"[FullyAsyncTrainer] rvrl gate CLOSED: exploration_cfg={type(exploration_cfg).__name__ if exploration_cfg is not None else 'None'}, "
+                        f"enable_raw={enable_raw!r} (resolved={enable})"
+                    )
+                    self._rvrl_gate_logged = True
+                return
+            if not getattr(self, "_rvrl_gate_logged", False):
+                k_e = getattr(exploration_cfg, "k_explore", "?")
+                print(f"[FullyAsyncTrainer] rvrl gate OPEN: enable={enable}, k_explore={k_e}")
+                self._rvrl_gate_logged = True
+            # Each helper isolated -- LP-side may fail (e.g., async_rollout_manager
+            # not initialized in this pipeline) without blocking the trainer-side
+            # rollout-bucket metrics, which carry the headline KPIs.
+            try:
+                self._collect_rvrl_lp_metrics(self.metrics)
+            except Exception as lp_e:
+                if not getattr(self, "_rvrl_lp_warned", False):
+                    print(
+                        f"[FullyAsyncTrainer] rvrl LP metrics unavailable "
+                        f"(rollout-bucket metrics still flow): {lp_e}"
+                    )
+                    self._rvrl_lp_warned = True
+            try:
+                self._collect_rvrl_rollout_metrics(batch, self.metrics, int(exploration_cfg.k_explore))
+            except Exception as ro_e:
+                import traceback
+                print(
+                    f"[FullyAsyncTrainer] rvrl rollout metrics failed (non-fatal): {ro_e}\n"
+                    f"{traceback.format_exc()}"
+                )
+        except Exception as e:
+            import traceback
+            print(
+                f"[FullyAsyncTrainer] rvrl metric collection failed (non-fatal): {e}\n"
+                f"{traceback.format_exc()}"
+            )
+
+    def _collect_rvrl_lp_metrics(self, metrics: dict) -> None:
+        """Pull LP counters from each vLLM HTTP server and aggregate.
+
+        Two paths to fetch the per-server counters depending on which
+        verl trainer pipeline this is:
+          1. Trainer-side validation path (``use_trainer_do_validate=true``):
+             ``self.async_rollout_manager.server_handles`` exists; iterate.
+          2. Fully-async path (this run): the AgentLoopManager lives inside
+             the rollouter Ray actor, not on the trainer. Delegate to
+             ``self.rollouter.get_exploration_stats.remote()`` which sums
+             counters internally and returns the aggregated dict.
+        """
+        agg = {}
+        async_mgr = getattr(self, "async_rollout_manager", None)
+        if async_mgr is not None:
+            servers = getattr(async_mgr, "server_handles", None) or []
+            if servers:
+                try:
+                    stats_list = ray.get(
+                        [s.get_exploration_stats.remote() for s in servers],
+                        timeout=30.0,
+                    )
+                    for snap in stats_list:
+                        if isinstance(snap, dict):
+                            for k, v in snap.items():
+                                agg[k] = agg.get(k, 0) + (v or 0)
+                except Exception as e:
+                    print(f"[FullyAsyncTrainer] rvrl lp stats fetch (direct) failed: {e}")
+        # Fallback: ask the rollouter to aggregate for us. This path covers
+        # the fully-async pipeline where the trainer doesn't see the rollout
+        # servers directly.
+        if not agg:
+            rollouter = getattr(self, "rollouter", None)
+            if rollouter is not None:
+                try:
+                    agg = ray.get(rollouter.get_exploration_stats.remote(), timeout=30.0)
+                    if not isinstance(agg, dict):
+                        agg = {}
+                except Exception as e:
+                    print(f"[FullyAsyncTrainer] rvrl lp stats fetch (via rollouter) failed: {e}")
+                    agg = {}
+        if not agg:
+            return
+        active = max(int(agg.get("active_positions", 0)), 1)
+        triggered = int(agg.get("triggered", 0))
+        perturbed = int(agg.get("perturbed", 0))
+        finished = int(agg.get("finished_seqs", 0))
+        active_steps = max(int(agg.get("active_seq_count_steps", 0)), 1)
+
+        rvrl = {
+            "rvrl/lp_trigger_rate": triggered / active,
+            "rvrl/lp_perturb_rate": (perturbed / triggered) if triggered > 0 else 0.0,
+            "rvrl/lp_perturb_per_seq_mean": (
+                int(agg.get("perturb_count_sum", 0)) / finished
+            ) if finished > 0 else 0.0,
+            "rvrl/lp_cap_hit_rate": (
+                int(agg.get("cap_hit_seqs", 0)) / finished
+            ) if finished > 0 else 0.0,
+            "rvrl/lp_skipped_outside_think": int(agg.get("skipped_outside_think", 0)) / active,
+            "rvrl/lp_skipped_min_pos": int(agg.get("skipped_min_pos", 0)) / active,
+            "rvrl/lp_active_seq_mean": int(agg.get("active_seq_count_sum", 0)) / active_steps,
+        }
+        metrics.update(rvrl)
+
+    def _collect_rvrl_rollout_metrics(self, batch, metrics: dict, k_explore: int) -> None:
+        """Slice scores/lengths by explore vs anchor rollout buckets."""
+        import numpy as np
+
+        if not hasattr(batch, "non_tensor_batch") or batch.non_tensor_batch is None:
+            return
+        ntb = batch.non_tensor_batch
+        if "__rollout_n__" not in ntb:
+            return
+        try:
+            rollout_n = np.asarray([int(x) if x is not None else -1 for x in ntb["__rollout_n__"]])
+        except Exception:
+            return
+        if rollout_n.size == 0:
+            return
+        explore_mask = rollout_n < k_explore
+        anchor_mask = rollout_n >= k_explore
+        n_explore = int(explore_mask.sum())
+        n_anchor = int(anchor_mask.sum())
+
+        # Scores: prefer summed token_level_scores (per-seq scalar reward).
+        # Fallback chain handles different verl trainer pipelines that store
+        # the per-sample scalar reward under different keys.
+        score_arr = None
+        try:
+            if "token_level_scores" in batch.batch.keys():
+                score_arr = batch.batch["token_level_scores"].sum(dim=-1).detach().cpu().numpy()
+            elif "rm_scores" in batch.batch.keys():
+                score_arr = batch.batch["rm_scores"].sum(dim=-1).detach().cpu().numpy()
+            elif "scores" in batch.batch.keys():
+                _t = batch.batch["scores"]
+                if _t.dim() > 1:
+                    _t = _t.sum(dim=-1)
+                score_arr = _t.detach().cpu().numpy()
+            elif "score" in ntb:
+                score_arr = np.asarray([float(x) if x is not None else 0.0 for x in ntb["score"]])
+            elif "acc" in ntb:
+                score_arr = np.asarray([float(x) if x is not None else 0.0 for x in ntb["acc"]])
+        except Exception:
+            score_arr = None
+
+        rvrl = {
+            "rvrl/n_explore_in_batch": n_explore,
+            "rvrl/n_anchor_in_batch": n_anchor,
+        }
+        if score_arr is not None and score_arr.size == rollout_n.size:
+            if n_explore > 0:
+                rvrl["rvrl/score_explore_mean"] = float(score_arr[explore_mask].mean())
+                rvrl["rvrl/score_explore_std"] = float(score_arr[explore_mask].std())
+            if n_anchor > 0:
+                rvrl["rvrl/score_anchor_mean"] = float(score_arr[anchor_mask].mean())
+                rvrl["rvrl/score_anchor_std"] = float(score_arr[anchor_mask].std())
+            if n_explore > 0 and n_anchor > 0:
+                rvrl["rvrl/score_diff"] = (
+                    rvrl["rvrl/score_explore_mean"] - rvrl["rvrl/score_anchor_mean"]
+                )
+            # best_of_group_explore_share: per-prompt group, was top-reward in explore?
+            if "__sample_index__" in ntb:
+                try:
+                    sample_idx = np.asarray(
+                        [int(x) if x is not None else -1 for x in ntb["__sample_index__"]]
+                    )
+                except Exception:
+                    sample_idx = None
+                if sample_idx is not None and sample_idx.size == score_arr.size:
+                    unique_groups = np.unique(sample_idx)
+                    hits = 0
+                    counted = 0
+                    for g in unique_groups:
+                        gmask = sample_idx == g
+                        if gmask.sum() < 2:
+                            continue
+                        gscore = score_arr[gmask]
+                        gexplore = explore_mask[gmask]
+                        # any tie? pick all argmaxes
+                        max_v = gscore.max()
+                        argmax_mask = gscore == max_v
+                        # if any explore rollout is among the argmaxes, count as hit
+                        if (argmax_mask & gexplore).any():
+                            hits += 1
+                        counted += 1
+                    if counted > 0:
+                        rvrl["rvrl/best_of_group_explore_share"] = hits / counted
+
+        # Response length per bucket from response_mask (excludes padding/tool tokens).
+        try:
+            if "response_mask" in batch.batch.keys():
+                resp_len = batch.batch["response_mask"].sum(dim=-1).detach().cpu().numpy()
+                if resp_len.size == rollout_n.size:
+                    if n_explore > 0:
+                        rvrl["rvrl/response_length_explore_mean"] = float(resp_len[explore_mask].mean())
+                    if n_anchor > 0:
+                        rvrl["rvrl/response_length_anchor_mean"] = float(resp_len[anchor_mask].mean())
+        except Exception:
+            pass
+
+        # format pass rate (vero reward wrapper field). reward_extra_info is
+        # merged into non_tensor_batch by _fit_compute_advantage; the key is
+        # 'format' (a 0/1 float per sample).
+        if "format" in ntb:
+            try:
+                fmt = np.asarray([float(x) if x is not None else 0.0 for x in ntb["format"]])
+                if fmt.size == rollout_n.size:
+                    if n_explore > 0:
+                        rvrl["rvrl/format_pass_explore"] = float(fmt[explore_mask].mean())
+                    if n_anchor > 0:
+                        rvrl["rvrl/format_pass_anchor"] = float(fmt[anchor_mask].mean())
+            except Exception:
+                pass
+
+        metrics.update(rvrl)
