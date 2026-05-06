@@ -382,6 +382,11 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         self.tokenizer = hf_tokenizer(local_path, trust_remote_code=trust_remote_code)
         self.processor = hf_processor(local_path, trust_remote_code=trust_remote_code)
 
+        if self.processor is not None and hasattr(self.processor, 'image_processor'):
+            max_pixels = self.config.data.get('max_pixels', None)
+            if max_pixels is not None:
+                self.processor.image_processor.max_pixels = int(max_pixels)
+
         if self.config.model.get("custom_chat_template", None) is not None:
             if self.processor is not None:
                 self.processor.chat_template = self.config.model.custom_chat_template
