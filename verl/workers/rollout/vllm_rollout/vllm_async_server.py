@@ -218,6 +218,64 @@ class vLLMHttpServer:
 
         self._preprocess_engine_kwargs(engine_kwargs)
 
+        # Entropy-aware exploration: propagate config to the logits processor
+        # and register the processor class with the vLLM engine. Zero effect
+        # when `exploration.enable` is False.
+        exploration_cfg = getattr(self.config, "exploration", None)
+        if exploration_cfg is not None and exploration_cfg.enable:
+            from verl.workers.rollout.exploration import entropy_dropout_lp as _edlp
+
+            _exp_cfg_dict = {
+                "enable": True,
+                "trigger_mode": getattr(exploration_cfg, "trigger_mode", "high"),
+                "top_prob_threshold": exploration_cfg.top_prob_threshold,
+                "tau_low": getattr(exploration_cfg, "tau_low", 0.3),
+                "tau_high": getattr(exploration_cfg, "tau_high", 0.7),
+                "perturb_prob": exploration_cfg.perturb_prob,
+                "drop_top_k": exploration_cfg.drop_top_k,
+                "min_position": exploration_cfg.min_position,
+                "max_perturbations_per_seq": exploration_cfg.max_perturbations_per_seq,
+                "restrict_to_think_region": exploration_cfg.restrict_to_think_region,
+                "think_open_token_id": exploration_cfg.think_open_token_id,
+                "think_close_token_id": exploration_cfg.think_close_token_id,
+                "seed": exploration_cfg.seed,
+            }
+            _edlp.set_exploration_config(_exp_cfg_dict)
+            # vLLM forces spawn for worker subprocesses inside Ray actors,
+            # which reimports the LP module fresh and discards our in-memory
+            # config. Mirror it through the environment so the LP's __init__
+            # can recover it on the worker side.
+            import json as _json
+            os.environ["VERL_EXPLORATION_CFG"] = _json.dumps(_exp_cfg_dict)
+            lps = list(engine_kwargs.get("logits_processors", []) or [])
+            lps.append(
+                "verl.workers.rollout.exploration.entropy_dropout_lp:EntropyDropoutLP"
+            )
+            engine_kwargs["logits_processors"] = lps
+            _trig_mode = getattr(exploration_cfg, "trigger_mode", "high")
+            if _trig_mode == "band":
+                logger.info(
+                    "rvrl exploration enabled (mode=band, k_explore=%d, "
+                    "tau_low=%.2f, tau_high=%.2f, p=%.2f, "
+                    "restrict_to_think=%s, drop_top_k=%d)",
+                    exploration_cfg.k_explore,
+                    getattr(exploration_cfg, "tau_low", 0.3),
+                    getattr(exploration_cfg, "tau_high", 0.7),
+                    exploration_cfg.perturb_prob,
+                    exploration_cfg.restrict_to_think_region,
+                    exploration_cfg.drop_top_k,
+                )
+            else:
+                logger.info(
+                    "rvrl exploration enabled (mode=high, k_explore=%d, tau=%.2f, p=%.2f, "
+                    "restrict_to_think=%s, drop_top_k=%d)",
+                    exploration_cfg.k_explore,
+                    exploration_cfg.top_prob_threshold,
+                    exploration_cfg.perturb_prob,
+                    exploration_cfg.restrict_to_think_region,
+                    exploration_cfg.drop_top_k,
+                )
+
         # Override default generation config from hugging face model config,
         # user can still override them by passing kwargs in each request.
         override_generation_config = self._get_override_generation_config()
@@ -499,6 +557,14 @@ class vLLMHttpServer:
         if audio_data is not None:
             multi_modal_data["audio"] = audio_data
 
+        # rvrl: when video tensors are pre-fetched by qwen_vl_utils (already at
+        # target frame count), forbid vLLM's processor from re-sampling so its
+        # placeholder count matches the prompt_ids tokenized by HF processor.
+        # Otherwise masked_scatter in qwen3_vl forward asserts mask>src.
+        if video_data is not None:
+            mm_processor_kwargs = dict(mm_processor_kwargs or {})
+            mm_processor_kwargs["do_sample_frames"] = False
+
         prompt_kwargs = {"prompt_token_ids": prompt_ids, "multi_modal_data": multi_modal_data}
         if mm_processor_kwargs:
             prompt_kwargs["mm_processor_kwargs"] = mm_processor_kwargs
@@ -640,6 +706,36 @@ class vLLMHttpServer:
     async def set_global_steps(self, global_steps: int):
         """Set the global steps of the model weights."""
         self.global_steps = global_steps
+
+    async def get_exploration_stats(self) -> dict:
+        """Snapshot and reset entropy-aware exploration LP counters.
+
+        The LP runs inside vLLM worker subprocesses (not in this Ray actor's
+        process). Counters live in module-level state in those workers and
+        are not visible from the actor's namespace. We therefore use
+        ``engine.collective_rpc`` to invoke ``collect_exploration_stats`` on
+        the worker extension class, then aggregate snapshots across workers.
+
+        Safe to call when exploration is disabled (returns zero counters).
+        Called by the trainer once per param-sync step to assemble
+        ``rvrl/lp_*`` W&B metrics.
+        """
+        try:
+            results = await self.engine.collective_rpc(
+                "collect_exploration_stats"
+            )
+            agg: dict = {}
+            for snap in results or []:
+                if not isinstance(snap, dict):
+                    continue
+                for k, v in snap.items():
+                    if v is None:
+                        continue
+                    agg[k] = agg.get(k, 0) + v
+            return agg
+        except Exception as e:
+            logger.warning(f"get_exploration_stats failed: {e}", exc_info=True)
+            return {}
 
     async def wait_for_requests_to_drain(self):
         await self.engine.wait_for_requests_to_drain()

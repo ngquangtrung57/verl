@@ -553,6 +553,36 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
         """Get rollout worker group"""
         return self.llm_server_manager.get_replicas()
 
+    async def get_exploration_stats(self) -> dict:
+        """Aggregate entropy-aware exploration LP counters across all vLLM
+        HTTP servers in this rollouter. Trainer calls this to populate the
+        ``rvrl/lp_*`` W&B keys without needing direct access to the rollouter's
+        AgentLoopManager (which only the rollouter side keeps).
+
+        Returns a dict of summed counters across servers (or ``{}`` if no
+        servers / exploration not enabled). Safe to call regardless of
+        exploration state.
+        """
+        try:
+            mgr = getattr(self, "async_rollout_manager", None)
+            if mgr is None:
+                return {}
+            servers = getattr(mgr, "server_handles", None) or []
+            if not servers:
+                return {}
+            stats_list = await asyncio.gather(
+                *[s.get_exploration_stats.remote() for s in servers],
+                return_exceptions=True,
+            )
+            agg = {}
+            for snap in stats_list:
+                if isinstance(snap, dict):
+                    for k, v in snap.items():
+                        agg[k] = agg.get(k, 0) + (v or 0)
+            return agg
+        except Exception:
+            return {}
+
     def get_max_queue_size(self):
         return self.max_queue_size
 
