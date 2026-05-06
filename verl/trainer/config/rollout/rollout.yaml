@@ -161,6 +161,61 @@ val_kwargs:
   # Whether to sample during training rollout. False uses greedy sampling.
   do_sample: False
 
+# Controlled exploration via entropy-aware token dropout at rollout time.
+# When `enable` is false (default), rollout behavior is bitwise-identical to baseline.
+exploration:
+
+  # Required for Hydra dataclass instantiation.
+  _target_: verl.workers.config.ExplorationConfig
+
+  # Master switch. false = exactly baseline behavior, zero overhead.
+  enable: false
+
+  # Of `rollout.n` responses per prompt, the first k use exploration sampling;
+  # the rest are unperturbed anchor rollouts. Must be <= rollout.n.
+  k_explore: 4
+
+  # Trigger selector:
+  #   "high" → perturb where max_prob > top_prob_threshold (original behavior).
+  #   "band" → perturb where tau_low < max_prob < tau_high (medium-confidence
+  #            decision points; alternatives are competitive). Use for
+  #            "Option α" experiments.
+  trigger_mode: "high"
+
+  # Trigger threshold on max-probability. Positions where top1 prob > tau are
+  # candidates for perturbation. Used when trigger_mode == "high". Range (0, 1).
+  top_prob_threshold: 0.9
+
+  # Lower / upper edges of the medium-confidence trigger band. Used when
+  # trigger_mode == "band". Must satisfy 0 <= tau_low < tau_high <= 1.
+  tau_low: 0.3
+  tau_high: 0.7
+
+  # Per triggered position, independent probability of actually masking. Range [0, 1].
+  perturb_prob: 0.3
+
+  # How many of the top tokens to mask (1 = just the argmax).
+  drop_top_k: 1
+
+  # Skip the first N tokens of the response (preserve format opening).
+  min_position: 8
+
+  # Cap total perturbations per sequence (prevents runaway derail).
+  max_perturbations_per_seq: 32
+
+  # If true, only perturb tokens generated inside <think>...</think>.
+  # Requires the token IDs below to match the model's tokenizer.
+  restrict_to_think_region: true
+
+  # Token IDs for <think> and </think>. Defaults are for Qwen3-VL-4B-Instruct.
+  # Update these if switching models.
+  think_open_token_id: 151667
+  think_close_token_id: 151668
+
+  # RNG seed (null = nondeterministic). Seeding yields reproducible
+  # exploration trajectories for debugging.
+  seed: null
+
 # Multi-turn interaction config for tools or chat.
 multi_turn:
 
