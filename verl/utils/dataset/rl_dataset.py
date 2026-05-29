@@ -477,6 +477,23 @@ class RLHFDataset(Dataset):
         if has_visual:
             from qwen_vl_utils import process_vision_info
 
+            # Inject data.max_pixels into each image dict so qwen_vl_utils.fetch_image
+            # smart_resizes (mirrors the async process_vision_info path above). Without
+            # this, AgentLoop's process_multi_modal_info path lets large images expand
+            # past max_prompt_length and crash agent_loop._postprocess.torch.cat
+            # (memory: v28_max_pixels_root_cause; f06/f08 hit this with 6878/8513 outliers).
+            max_pixels = None
+            if config is not None:
+                max_pixels = config.get("max_pixels", None)
+            if max_pixels is not None:
+                for msg in messages:
+                    content = msg.get("content")
+                    if not isinstance(content, list):
+                        continue
+                    for item in content:
+                        if isinstance(item, dict) and item.get("type") == "image":
+                            item.setdefault("max_pixels", int(max_pixels))
+
             images, videos = process_vision_info(
                 messages, image_patch_size=image_patch_size, return_video_metadata=True
             )

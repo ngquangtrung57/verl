@@ -463,6 +463,10 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
 
         self._validate_config()
         self._create_dataloader(train_dataset, val_dataset, collate_fn, train_sampler)
+        # Upstream's RayPPOTrainer.__init__ calls self._init_dump_executor() after
+        # _create_dataloader; we don't chain super().__init__() so replicate it
+        # explicitly. _dump_generations references self._dump_executor.
+        self._init_dump_executor()
 
         self.total_rollout_steps = len(self.train_dataloader) * self.config.trainer.total_epochs
         if self.config.rollout.total_rollout_steps is not None:
@@ -536,7 +540,11 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
                 / (self.required_samples * self.config.async_training.trigger_parameter_sync_step)
             )
 
-            self.max_concurrent_samples = len(self.llm_server_manager.get_replicas()) * 16
+            # rvrl: per-replica concurrent-sample multiplier is configurable via env var.
+            # Upstream's hardcoded 16 underutilizes vLLM at H100 + TP=2; 32 doubles
+            # rollout concurrency. Fallback to 16 preserves upstream behavior.
+            _per_replica_cap = int(os.environ.get("VERL_MAX_CONCURRENT_PER_REPLICA", "16"))
+            self.max_concurrent_samples = len(self.llm_server_manager.get_replicas()) * _per_replica_cap
             self.max_concurrent_samples = min(self.max_concurrent_samples, self.max_required_samples)
             self.max_queue_size = self.max_required_samples
 

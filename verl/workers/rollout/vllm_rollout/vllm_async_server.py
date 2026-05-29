@@ -239,6 +239,11 @@ class vLLMHttpServer:
                 "think_open_token_id": exploration_cfg.think_open_token_id,
                 "think_close_token_id": exploration_cfg.think_close_token_id,
                 "seed": exploration_cfg.seed,
+                # v2 knobs — must be threaded to vLLM workers via env var so
+                # the LP recovers them inside the spawned worker process.
+                "deterministic": getattr(exploration_cfg, "deterministic", False),
+                "mask_from_loss": getattr(exploration_cfg, "mask_from_loss", False),
+                "prompt_exploration_prob": getattr(exploration_cfg, "prompt_exploration_prob", 1.0),
             }
             _edlp.set_exploration_config(_exp_cfg_dict)
             # vLLM forces spawn for worker subprocesses inside Ray actors,
@@ -636,6 +641,17 @@ class vLLMHttpServer:
 
         if hasattr(final_res.outputs[0], "num_preempted"):
             num_preempted = final_res.outputs[0].num_preempted
+
+        # v2: for exploration requests, drain the per-request dropped-position
+        # list from the LP side-channel and pack it into extra_fields. Empty
+        # list when the LP never triggered (e.g. response had no high-conf
+        # tokens). Other code paths see a missing key and treat as no drops.
+        extra_args = getattr(sampling_params, "extra_args", None)
+        if extra_args and extra_args.get("rvrl_exploration"):
+            req_uuid = extra_args.get("rvrl_req_uuid")
+            if req_uuid:
+                from verl.workers.rollout.exploration import consume_dropped_positions
+                extra_fields["exploration_drop_positions"] = consume_dropped_positions(str(req_uuid))
 
         return TokenOutput(
             token_ids=token_ids,

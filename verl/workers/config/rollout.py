@@ -97,6 +97,11 @@ class ExplorationConfig(BaseConfig):
     think_open_token_id: int = 151667  # Qwen3-VL <think>
     think_close_token_id: int = 151668  # Qwen3-VL </think>
     seed: Optional[int] = None
+    # v2 (per-prompt deterministic + loss-mask) knobs. Defaults preserve v1 behavior.
+    prompt_exploration_prob: float = 1.0   # 1.0 = every prompt eligible (v1 back-compat)
+    deterministic: bool = False            # False = stochastic perturb_prob gate (v1)
+    mask_from_loss: bool = False           # False = forced tokens contribute to PG (v1)
+    selection_seed: Optional[int] = None   # RNG seed for per-prompt Bernoulli; None = nondeterministic
 
 
 @dataclass
@@ -415,6 +420,11 @@ class RolloutConfig(BaseConfig):
                 raise ValueError("exploration.drop_top_k must be >= 1")
             if self.exploration.min_position < 0:
                 raise ValueError("exploration.min_position must be >= 0")
+            if not 0.0 <= self.exploration.prompt_exploration_prob <= 1.0:
+                raise ValueError(
+                    "exploration.prompt_exploration_prob must be in [0, 1] "
+                    f"(got {self.exploration.prompt_exploration_prob})"
+                )
 
         if self.disaggregation.enabled and self.name != "sglang":
             raise ValueError(

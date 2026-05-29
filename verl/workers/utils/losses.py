@@ -88,6 +88,10 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
         fields.append("rollout_is_weights")
     if "ref_log_prob" in data:
         fields.append("ref_log_prob")
+    # v2: thread exploration_drop_mask through to-padded conversion when present.
+    has_drop_mask = "exploration_drop_mask" in data
+    if has_drop_mask:
+        fields.append("exploration_drop_mask")
     data = data.select(*fields).to_padded_tensor()
 
     response_mask = data["response_mask"].to(bool)
@@ -95,6 +99,20 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
     old_log_prob = data["old_log_probs"]
     advantages = data["advantages"]
     rollout_is_weights = data.get("rollout_is_weights", None)
+
+    # v2: build effective_mask for PG aggregation. Exploration-dropped positions
+    # (forced resamples) are excluded from the policy gradient — they are not
+    # the policy's own choice, so we should not reinforce them. response_mask
+    # itself is kept intact so entropy/KL/length metrics still cover the full
+    # response.
+    if has_drop_mask:
+        drop_mask = data["exploration_drop_mask"].to(bool)
+        if drop_mask.shape == response_mask.shape:
+            effective_mask = response_mask & ~drop_mask
+        else:
+            effective_mask = response_mask
+    else:
+        effective_mask = response_mask
 
     loss_agg_mode = config.loss_agg_mode
 
@@ -105,7 +123,7 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
         old_log_prob=old_log_prob,
         log_prob=log_prob,
         advantages=advantages,
-        response_mask=response_mask,
+        response_mask=effective_mask,
         loss_agg_mode=loss_agg_mode,
         config=config,
         rollout_is_weights=rollout_is_weights,

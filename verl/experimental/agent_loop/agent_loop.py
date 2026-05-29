@@ -531,21 +531,89 @@ class AgentLoopWorker:
             and config.exploration.enable
             and config.exploration.k_explore > 0
         )
+        # v2: per-prompt Bernoulli gate. Each unique sample_index in the batch is
+        # independently selected with probability prompt_exploration_prob; when 1.0
+        # (default), every prompt is eligible and behavior collapses back to v1.
+        prompt_explore_map: dict[int, bool] = {}
+        if exploration_enabled:
+            p_prompt = float(getattr(config.exploration, "prompt_exploration_prob", 1.0))
+            if p_prompt >= 1.0:
+                for ti in trajectory_info:
+                    prompt_explore_map[int(ti["sample_index"])] = True
+            else:
+                # NOTE: in async mode with gen_batch_size=1, each call to this
+                # function processes 1 prompt × n=8 rollouts, so the set of
+                # unique "sample_index" values is always {0} (the within-batch
+                # index, not the dataset row id). A seeded RNG based on
+                # sample_index thus collapses to a deterministic constant.
+                # Use a fresh unseeded RNG per call so each prompt gets an
+                # independent ~50% draw. Across many training steps, this
+                # produces the expected per-prompt 0.5 selection rate.
+                unique_sids = {int(ti["sample_index"]) for ti in trajectory_info}
+                if len(unique_sids) <= 1:
+                    # gen_batch_size=1 fast path: single draw governs the whole batch.
+                    selected = bool(np.random.random() < p_prompt)
+                    for sid in unique_sids:
+                        prompt_explore_map[sid] = selected
+                else:
+                    # gen_batch_size>1: per-prompt independent draws.
+                    rng = np.random.default_rng()
+                    for sid in unique_sids:
+                        prompt_explore_map[sid] = bool(rng.random() < p_prompt)
+        # v2 diagnostic: print every ~20 batches so we can see Bernoulli draws beyond the first.
+        if exploration_enabled:
+            counter = globals().get("_RVRL_AGENT_LOOP_PRINT_COUNTER", 0)
+            globals()["_RVRL_AGENT_LOOP_PRINT_COUNTER"] = counter + 1
+            if counter % 20 == 0:
+                n_true = sum(1 for v in prompt_explore_map.values() if v)
+                n_total = len(prompt_explore_map)
+                sample_ids = sorted(prompt_explore_map.keys())[:8]
+                print(
+                    f"[rvrl-debug] agent_loop.generate_sequences[batch={counter}] "
+                    f"p_prompt={p_prompt} n_prompts={n_total} n_selected={n_true} "
+                    f"sample_id_examples={sample_ids} validate={validate} "
+                    f"global_steps={batch.meta_info.get('global_steps', 'MISSING')} "
+                    f"explore_map={dict(list(prompt_explore_map.items())[:5])}",
+                    flush=True,
+                )
         tasks = []
+        n_extra_args_set = 0  # diagnostic counter
         for i in range(len(batch)):
             trace_this_sample = i in traced_indices
             kwargs = {k: v[i] for k, v in batch.non_tensor_batch.items() if k != "__do_sample__"}
             sample_sampling_params = dict(sampling_params)
             if not validate and per_sample_do_sample is not None and not bool(per_sample_do_sample[i]):
                 apply_greedy_sampling_params(sample_sampling_params)
-            if exploration_enabled and trajectory_info[i]["rollout_n"] < config.exploration.k_explore:
+            if (
+                exploration_enabled
+                and prompt_explore_map.get(int(trajectory_info[i]["sample_index"]), False)
+                and trajectory_info[i]["rollout_n"] < config.exploration.k_explore
+            ):
                 existing = sample_sampling_params.get("extra_args") or {}
-                sample_sampling_params["extra_args"] = {**existing, "rvrl_exploration": True}
+                # Stamp a per-request UUID so the LP can bind dropped-position
+                # records to a stable key (independent of vLLM slot reshuffles).
+                rvrl_uuid = str(uuid4())
+                sample_sampling_params["extra_args"] = {
+                    **existing,
+                    "rvrl_exploration": True,
+                    "rvrl_req_uuid": rvrl_uuid,
+                }
+                n_extra_args_set += 1
             tasks.append(
                 asyncio.create_task(
                     self._run_agent_loop(sample_sampling_params, trajectory_info[i], trace=trace_this_sample, **kwargs)
                 )
             )
+        # v2 diagnostic: print every ~20 batches so we can see dispatch count beyond the first.
+        if exploration_enabled:
+            dcounter = globals().get("_RVRL_AGENT_LOOP_DISPATCH_COUNTER", 0)
+            globals()["_RVRL_AGENT_LOOP_DISPATCH_COUNTER"] = dcounter + 1
+            if dcounter % 20 == 0:
+                print(
+                    f"[rvrl-debug] agent_loop dispatch[batch={dcounter}]: n_requests={len(batch)} "
+                    f"n_extra_args_set={n_extra_args_set} (expected ~{len([sid for sid, v in prompt_explore_map.items() if v]) * config.exploration.k_explore})",
+                    flush=True,
+                )
         outputs = await asyncio.gather(*tasks)
 
         output = self._postprocess(
@@ -931,6 +999,23 @@ class AgentLoopWorker:
         if inputs[0].teacher_logprobs is not None and inputs[0].teacher_ids is not None:
             optional_outputs["teacher_logprobs"] = torch.cat([input.teacher_logprobs for input in inputs], dim=0)
             optional_outputs["teacher_ids"] = torch.cat([input.teacher_ids for input in inputs], dim=0)
+
+        # v2: densify per-sample exploration_drop_positions lists into a dense
+        # [bsz, response_length] BoolTensor. Only added when at least one sample
+        # carries a non-empty drop list (so baseline runs see no extra key).
+        has_drop = any(
+            input.extra_fields.get("exploration_drop_positions") for input in inputs
+        )
+        if has_drop:
+            response_length = response_mask.size(1)
+            drop_mask = torch.zeros_like(response_mask, dtype=torch.bool)
+            for i, input_item in enumerate(inputs):
+                positions = input_item.extra_fields.get("exploration_drop_positions") or []
+                for p in positions:
+                    if 0 <= int(p) < response_length:
+                        drop_mask[i, int(p)] = True
+            optional_outputs["exploration_drop_mask"] = drop_mask
+
         batch = TensorDict(
             {
                 "prompts": prompt_ids,  # [bsz, prompt_length]

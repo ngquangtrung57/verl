@@ -156,6 +156,10 @@ class FullyAsyncTrainer(SeparateRayPPOTrainer):
         # Reference to rollouter for parameter synchronization
         self.rollouter = None
         self.checkpoint_manager = None
+        # Upstream's RayPPOTrainer.__init__ calls self._init_dump_executor() after
+        # _create_dataloader; we don't chain super().__init__() so replicate it
+        # explicitly. _dump_generations references self._dump_executor.
+        self._init_dump_executor()
 
         # Hybrid checkpoint manager for trainer-side validation (use_trainer_do_validate)
         # Uses naive backend to sync weights from trainer to hybrid rollout replicas.

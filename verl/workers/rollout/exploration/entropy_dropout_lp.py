@@ -48,7 +48,34 @@ _EXPLORATION_CFG: dict = {
     "think_open_token_id": 151667,
     "think_close_token_id": 151668,
     "seed": None,
+    # v2 knobs (per-prompt deterministic + loss-mask). Defaults preserve v1.
+    "deterministic": False,
+    "mask_from_loss": False,
+    "prompt_exploration_prob": 1.0,
 }
+
+
+# v2 side-channel: dropped-token positions keyed by per-request UUID stamped
+# from agent_loop. Populated inside ``apply`` when a deterministic explore
+# request hits a trigger; consumed once by vllm_async_server at request
+# completion via :func:`consume_dropped_positions`. Lives at module scope so
+# it survives across BatchUpdate moves and is process-wide accessible.
+_DROPPED_POSITIONS_LOCK = threading.Lock()
+_DROPPED_POSITIONS: dict[str, list[int]] = {}
+
+
+def consume_dropped_positions(req_uuid: str) -> list[int]:
+    """Pop and return the list of dropped token positions for ``req_uuid``.
+
+    Called once by ``vllm_async_server`` when finalizing an exploration
+    request. If the LP never recorded any drops for this UUID (e.g. the
+    request had no trigger), returns an empty list. Idempotent: a second
+    call returns ``[]``.
+    """
+    if not req_uuid:
+        return []
+    with _DROPPED_POSITIONS_LOCK:
+        return _DROPPED_POSITIONS.pop(req_uuid, [])
 
 
 # One-shot debug-print flags. Print key state once per worker process so we
@@ -142,7 +169,9 @@ class EntropyDropoutLP(LogitsProcessor):
                 f"trigger_mode={cfg.get('trigger_mode', 'high')} "
                 f"tau={cfg['top_prob_threshold']} "
                 f"tau_low={cfg.get('tau_low', 0.3)} tau_high={cfg.get('tau_high', 0.7)} "
-                f"p={cfg['perturb_prob']} "
+                f"p={cfg['perturb_prob']} deterministic={cfg.get('deterministic', False)} "
+                f"mask_from_loss={cfg.get('mask_from_loss', False)} "
+                f"prompt_explore_prob={cfg.get('prompt_exploration_prob', 1.0)} "
                 f"drop_top_k={cfg['drop_top_k']} min_pos={cfg['min_position']} "
                 f"cap={cfg['max_perturbations_per_seq']} "
                 f"restrict_think={cfg['restrict_to_think_region']} "
@@ -163,6 +192,8 @@ class EntropyDropoutLP(LogitsProcessor):
         self.restrict_think: bool = bool(cfg["restrict_to_think_region"])
         self.think_open: int = int(cfg["think_open_token_id"])
         self.think_close: int = int(cfg["think_close_token_id"])
+        # v2: deterministic drop (skip the per-token Bernoulli gate when True).
+        self.deterministic: bool = bool(cfg.get("deterministic", False))
         seed = cfg.get("seed")
 
         self.device = device
@@ -174,6 +205,10 @@ class EntropyDropoutLP(LogitsProcessor):
         self.pos_count = torch.zeros(self.max_reqs, dtype=torch.int32, device=device)
 
         self.output_tok_refs: dict[int, list[int]] = {}
+        # v2: slot -> per-request UUID (stamped by agent_loop via extra_args).
+        # Lets ``apply`` record dropped positions to the module-level table
+        # under the stable per-request key rather than the volatile slot idx.
+        self.idx_to_req: dict[int, str] = {}
 
         self.gen = torch.Generator(device=device)
         if seed is not None:
@@ -201,6 +236,9 @@ class EntropyDropoutLP(LogitsProcessor):
             self.active[idx] = False
             self.inside_think[idx] = False
             self.output_tok_refs.pop(idx, None)
+            # v2: drop the slot->uuid binding; the dropped-positions list in
+            # _DROPPED_POSITIONS stays alive until the consumer pops it.
+            self.idx_to_req.pop(idx, None)
         if finished_active:
             try:
                 with _LP_COUNTERS_LOCK:
@@ -236,10 +274,17 @@ class EntropyDropoutLP(LogitsProcessor):
                 self.perturb_count[idx] = 0
                 self.pos_count[idx] = 0
                 self.output_tok_refs[idx] = output_tok_ids
+                # v2: bind slot -> per-request UUID for the side-channel table.
+                req_uuid = extra.get("rvrl_req_uuid") if extra is not None else None
+                if req_uuid:
+                    self.idx_to_req[idx] = str(req_uuid)
+                else:
+                    self.idx_to_req.pop(idx, None)
             else:
                 self.active[idx] = False
                 self.inside_think[idx] = False
                 self.output_tok_refs.pop(idx, None)
+                self.idx_to_req.pop(idx, None)
 
         for a, b, direct in batch_update.moved:
             if direct == MoveDirectionality.SWAP:
@@ -253,6 +298,13 @@ class EntropyDropoutLP(LogitsProcessor):
                     self.output_tok_refs[b] = ra
                 if rb is not None:
                     self.output_tok_refs[a] = rb
+                # v2: mirror idx_to_req swap
+                ua = self.idx_to_req.pop(a, None)
+                ub = self.idx_to_req.pop(b, None)
+                if ua is not None:
+                    self.idx_to_req[b] = ua
+                if ub is not None:
+                    self.idx_to_req[a] = ub
             else:
                 self.active[b] = self.active[a]
                 self.inside_think[b] = self.inside_think[a]
@@ -265,6 +317,12 @@ class EntropyDropoutLP(LogitsProcessor):
                     self.output_tok_refs[b] = ra
                 else:
                     self.output_tok_refs.pop(b, None)
+                # v2: mirror idx_to_req unidirectional move
+                ua = self.idx_to_req.pop(a, None)
+                if ua is not None:
+                    self.idx_to_req[b] = ua
+                else:
+                    self.idx_to_req.pop(b, None)
 
     def apply(self, logits: torch.Tensor) -> torch.Tensor:
         B = logits.size(0)
@@ -356,8 +414,13 @@ class EntropyDropoutLP(LogitsProcessor):
         if n_trigger == 0:
             return logits
 
-        roll = torch.rand(B, generator=self.gen, device=logits.device)
-        do_perturb = trigger & (roll < self.p)
+        if self.deterministic:
+            # v2: skip the per-token Bernoulli gate; every triggered position
+            # is dropped. Matches user-requested "drop 100% when active".
+            do_perturb = trigger
+        else:
+            roll = torch.rand(B, generator=self.gen, device=logits.device)
+            do_perturb = trigger & (roll < self.p)
         rows = do_perturb.nonzero(as_tuple=True)[0]
         n_perturb = int(rows.numel())
 
@@ -385,4 +448,19 @@ class EntropyDropoutLP(LogitsProcessor):
 
         logits[rows.unsqueeze(1), top_idx[rows, : self.drop_top_k]] = float("-inf")
         self.perturb_count[rows] += 1
+
+        # v2: record dropped-token positions for downstream loss masking.
+        # The position recorded is the 1-indexed response position (matches
+        # pos_count at this point in apply()). We store under the
+        # per-request UUID so the consumer can pop it after the request
+        # finalizes. Only paid when idx_to_req is non-empty (i.e. agent_loop
+        # stamped UUIDs for explore requests).
+        if self.idx_to_req:
+            rows_cpu = rows.detach().to("cpu").tolist()
+            pos_at_drop = self.pos_count[rows].detach().to("cpu").tolist()
+            with _DROPPED_POSITIONS_LOCK:
+                for r, p in zip(rows_cpu, pos_at_drop):
+                    uuid = self.idx_to_req.get(int(r))
+                    if uuid:
+                        _DROPPED_POSITIONS.setdefault(uuid, []).append(int(p) - 1)
         return logits

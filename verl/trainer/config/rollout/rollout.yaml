@@ -216,6 +216,26 @@ exploration:
   # exploration trajectories for debugging.
   seed: null
 
+  # v2: per-prompt Bernoulli gate. Each prompt in the batch is independently
+  # selected for exploration with this probability. Within selected prompts,
+  # the first k_explore rollouts still carry the rvrl_exploration flag.
+  # 1.0 = every prompt eligible (v1 behavior).
+  prompt_exploration_prob: 1.0
+
+  # v2: when true, every triggered position (top1_prob > tau) is dropped
+  # deterministically — `perturb_prob` is ignored. When false, the v1
+  # stochastic gate (Bernoulli(perturb_prob)) applies.
+  deterministic: false
+
+  # v2: when true, positions where the LP forced a resample are excluded
+  # from the policy-gradient loss aggregation. response_mask itself is left
+  # untouched, so entropy/KL/length metrics still include these positions.
+  mask_from_loss: false
+
+  # v2: RNG seed for the per-prompt Bernoulli draw (null = nondeterministic).
+  # Independent of `seed` (which governs the in-LP perturb_prob gate).
+  selection_seed: null
+
 # Multi-turn tool config.
 multi_turn:
 
