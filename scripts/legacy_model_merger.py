@@ -290,7 +290,11 @@ class FSDPModelMerger(BaseModelMerger):
         self, mesh: np.ndarray, mesh_dim_names: tuple[str, ...]
     ) -> tuple[int, tuple[int, ...]]:
         """Calculates the total number of shards and the shape of the device mesh."""
-        assert mesh_dim_names in (("fsdp",), ("ddp", "fsdp")), f"Unsupported mesh_dim_names {mesh_dim_names}"
+        assert mesh_dim_names in (
+            ("fsdp",),
+            ("ddp", "fsdp"),
+            ("hsdp_replicate", "hsdp_shard"),
+        ), f"Unsupported mesh_dim_names {mesh_dim_names}"
 
         if "tp" in mesh_dim_names:
             # TODO: "tp" is not supported yet due to the above assert
@@ -342,8 +346,8 @@ class FSDPModelMerger(BaseModelMerger):
                     state_dict[key].append(tensor._local_tensor.bfloat16())
 
                     placements = tuple(tensor.placements)
-                    # replicated placement at dp dimension can be discarded
-                    if mesh_dim_names[0] in ("dp", "ddp"):
+                    # replicated placement at dp/replicate dimension can be discarded
+                    if mesh_dim_names[0] in ("dp", "ddp", "hsdp_replicate"):
                         placements = placements[1:]
 
                     if key not in param_placements:

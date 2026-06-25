@@ -65,7 +65,16 @@ def get_ppo_ray_runtime_env():
     # Ray subprocesses don't inherit the launcher env by default. VLLM_RPC_TIMEOUT
     # in particular controls execute_model RPC patience — needed when a single
     # forward pass exceeds vLLM's 60s default (e.g. long video val rollouts).
-    for forwarded_key in ("VLLM_RPC_TIMEOUT", "VLLM_USE_V1", "TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC", "NCCL_TIMEOUT"):
+    # VERL_MAX_CONCURRENT_PER_REPLICA sets the rollouter's per-replica concurrent-sample
+    # cap (fully_async_rollouter.py:546); without forwarding it here the Ray actor falls
+    # back to the default 16 and the launcher's shell export is a silent no-op.
+    for forwarded_key in (
+        "VLLM_RPC_TIMEOUT",
+        "VLLM_USE_V1",
+        "TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC",
+        "NCCL_TIMEOUT",
+        "VERL_MAX_CONCURRENT_PER_REPLICA",
+    ):
         if os.environ.get(forwarded_key) is not None:
             runtime_env["env_vars"][forwarded_key] = os.environ[forwarded_key]
     return runtime_env
