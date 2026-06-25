@@ -1001,4 +1001,27 @@ class FullyAsyncTrainer(SeparateRayPPOTrainer):
             except Exception:
                 pass
 
+        # two-wave variance-targeted exploration metrics. The keys are present
+        # only when two_wave_enable fired in agent_loop (passive object arrays);
+        # baseline / legacy-explore runs skip this block entirely. The explore
+        # flag is constant within a prompt and every prompt contributes the same
+        # n rollouts, so a plain mean over rollouts == the per-prompt fraction.
+        if "__two_wave_explored__" in ntb:
+            try:
+                flags = [bool(x) for x in ntb["__two_wave_explored__"] if x is not None]
+                if flags:
+                    rvrl["rvrl/two_wave_explore_frac"] = float(np.mean(flags))
+            except Exception:
+                pass
+        if "__wave1_var__" in ntb:
+            try:
+                wave1_vars = np.asarray(
+                    [float(x) for x in ntb["__wave1_var__"] if x is not None], dtype=float
+                )
+                if wave1_vars.size > 0:
+                    rvrl["rvrl/wave1_var_mean"] = float(wave1_vars.mean())
+                    rvrl["rvrl/wave1_var_p50"] = float(np.median(wave1_vars))
+            except Exception:
+                pass
+
         metrics.update(rvrl)

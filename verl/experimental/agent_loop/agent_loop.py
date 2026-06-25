@@ -576,50 +576,184 @@ class AgentLoopWorker:
                     f"explore_map={dict(list(prompt_explore_map.items())[:5])}",
                     flush=True,
                 )
-        tasks = []
-        n_extra_args_set = 0  # diagnostic counter
-        for i in range(len(batch)):
+        # two-wave variance-targeted exploration: when enabled, route to a
+        # per-prompt two-wave dispatcher that rolls wave-1 anchors normally,
+        # measures wave-1 reward variance, then conditionally explores wave-2.
+        # Default OFF (two_wave_enable=false) => the legacy else-branch below runs
+        # byte-identical (only re-indented). Never fires on validation or n<2.
+        two_wave = (
+            exploration_enabled
+            and getattr(config.exploration, "two_wave_enable", False)
+            and not validate
+            and len(batch) >= 2
+        )
+        if two_wave:
+            outputs = await self._dispatch_two_wave(
+                batch,
+                sampling_params,
+                trajectory_info,
+                traced_indices,
+                per_sample_do_sample,
+                config,
+                validate,
+            )
+        else:
+            tasks = []
+            n_extra_args_set = 0  # diagnostic counter
+            for i in range(len(batch)):
+                trace_this_sample = i in traced_indices
+                kwargs = {k: v[i] for k, v in batch.non_tensor_batch.items() if k != "__do_sample__"}
+                sample_sampling_params = dict(sampling_params)
+                if not validate and per_sample_do_sample is not None and not bool(per_sample_do_sample[i]):
+                    apply_greedy_sampling_params(sample_sampling_params)
+                if (
+                    exploration_enabled
+                    and prompt_explore_map.get(int(trajectory_info[i]["sample_index"]), False)
+                    and trajectory_info[i]["rollout_n"] < config.exploration.k_explore
+                ):
+                    existing = sample_sampling_params.get("extra_args") or {}
+                    # Stamp a per-request UUID so the LP can bind dropped-position
+                    # records to a stable key (independent of vLLM slot reshuffles).
+                    rvrl_uuid = str(uuid4())
+                    sample_sampling_params["extra_args"] = {
+                        **existing,
+                        "rvrl_exploration": True,
+                        "rvrl_req_uuid": rvrl_uuid,
+                    }
+                    n_extra_args_set += 1
+                tasks.append(
+                    asyncio.create_task(
+                        self._run_agent_loop(
+                            sample_sampling_params, trajectory_info[i], trace=trace_this_sample, **kwargs
+                        )
+                    )
+                )
+            # v2 diagnostic: print every ~20 batches so we can see dispatch count beyond the first.
+            if exploration_enabled:
+                dcounter = globals().get("_RVRL_AGENT_LOOP_DISPATCH_COUNTER", 0)
+                globals()["_RVRL_AGENT_LOOP_DISPATCH_COUNTER"] = dcounter + 1
+                if dcounter % 20 == 0:
+                    print(
+                        f"[rvrl-debug] agent_loop dispatch[batch={dcounter}]: n_requests={len(batch)} "
+                        f"n_extra_args_set={n_extra_args_set} (expected ~{len([sid for sid, v in prompt_explore_map.items() if v]) * config.exploration.k_explore})",
+                        flush=True,
+                    )
+            outputs = await asyncio.gather(*tasks)
+
+        output = self._postprocess(
+            outputs, input_non_tensor_batch=batch.non_tensor_batch, validate=batch.meta_info.get("validate", False)
+        )
+        return output
+
+    async def _dispatch_two_wave(
+        self,
+        batch: DataProto,
+        sampling_params: dict[str, Any],
+        trajectory_info: list[dict[str, Any]],
+        traced_indices: set,
+        per_sample_do_sample,
+        config,
+        validate: bool,
+    ) -> list:
+        """Two-wave variance-targeted exploration for one prompt's n rollouts.
+
+        Wave 1 = ordinals [0, n_anchor): NORMAL sampling, never explored. After
+        awaiting wave 1, reward is already populated inline (``_run_agent_loop``
+        -> ``_compute_score``), so we measure wave-1 reward variance. Wave 2 =
+        ordinals [n_anchor, n): exploration is stamped on ALL of wave-2 iff the
+        wave-1 group is degenerate (low variance), to manufacture variance and
+        restore a GRPO gradient. Order is preserved (gather preserves order;
+        outputs = wave1 + wave2 = contiguous rollout_n), so uid / drop-mask /
+        loss-mask flows downstream are unchanged.
+        """
+        n = len(batch)
+        anchor_fraction = float(getattr(config.exploration, "anchor_fraction", 0.5))
+        # clamp so each wave is always non-empty (n=8, 0.5 => 4; never 0, never n).
+        n_anchor = max(1, min(n - 1, int(round(n * anchor_fraction))))
+
+        def make_task(i: int, allow_explore: bool):
             trace_this_sample = i in traced_indices
             kwargs = {k: v[i] for k, v in batch.non_tensor_batch.items() if k != "__do_sample__"}
             sample_sampling_params = dict(sampling_params)
             if not validate and per_sample_do_sample is not None and not bool(per_sample_do_sample[i]):
-                apply_greedy_sampling_params(sample_sampling_params)
-            if (
-                exploration_enabled
-                and prompt_explore_map.get(int(trajectory_info[i]["sample_index"]), False)
-                and trajectory_info[i]["rollout_n"] < config.exploration.k_explore
-            ):
+                # Replicate apply_greedy_sampling_params (nested in generate_sequences).
+                sample_sampling_params["top_p"] = 1.0
+                sample_sampling_params["top_k"] = -1
+                sample_sampling_params["temperature"] = 0
+            if allow_explore:
                 existing = sample_sampling_params.get("extra_args") or {}
-                # Stamp a per-request UUID so the LP can bind dropped-position
-                # records to a stable key (independent of vLLM slot reshuffles).
+                # Identical stamp to the legacy path. Wave-2 owns the explore
+                # decision, so we do NOT AND with the legacy rollout_n<k_explore rule.
                 rvrl_uuid = str(uuid4())
                 sample_sampling_params["extra_args"] = {
                     **existing,
                     "rvrl_exploration": True,
                     "rvrl_req_uuid": rvrl_uuid,
                 }
-                n_extra_args_set += 1
-            tasks.append(
-                asyncio.create_task(
-                    self._run_agent_loop(sample_sampling_params, trajectory_info[i], trace=trace_this_sample, **kwargs)
-                )
+            return asyncio.create_task(
+                self._run_agent_loop(sample_sampling_params, trajectory_info[i], trace=trace_this_sample, **kwargs)
             )
-        # v2 diagnostic: print every ~20 batches so we can see dispatch count beyond the first.
-        if exploration_enabled:
-            dcounter = globals().get("_RVRL_AGENT_LOOP_DISPATCH_COUNTER", 0)
-            globals()["_RVRL_AGENT_LOOP_DISPATCH_COUNTER"] = dcounter + 1
-            if dcounter % 20 == 0:
-                print(
-                    f"[rvrl-debug] agent_loop dispatch[batch={dcounter}]: n_requests={len(batch)} "
-                    f"n_extra_args_set={n_extra_args_set} (expected ~{len([sid for sid, v in prompt_explore_map.items() if v]) * config.exploration.k_explore})",
-                    flush=True,
-                )
-        outputs = await asyncio.gather(*tasks)
 
-        output = self._postprocess(
-            outputs, input_non_tensor_batch=batch.non_tensor_batch, validate=batch.meta_info.get("validate", False)
-        )
-        return output
+        wave1 = await asyncio.gather(*[make_task(i, False) for i in range(n_anchor)])
+        explore, wave1_var = self._wave1_low_variance(wave1, config)
+        wave2 = await asyncio.gather(*[make_task(i, explore) for i in range(n_anchor, n)])
+
+        outputs = list(wave1) + list(wave2)
+        # Passive per-rollout metadata (constant within the prompt). Auto-flows
+        # into non_tensor_batch via _postprocess's all-keys union; consumed by the
+        # trainer's rvrl/two_wave_* metrics. Baseline runs never see these keys.
+        for o in outputs:
+            o.extra_fields["__two_wave_explored__"] = bool(explore)
+            o.extra_fields["__wave1_var__"] = float(wave1_var)
+
+        counter = globals().get("_RVRL_TWO_WAVE_PRINT_COUNTER", 0)
+        globals()["_RVRL_TWO_WAVE_PRINT_COUNTER"] = counter + 1
+        if counter % 20 == 0:
+            print(
+                f"[rvrl-debug] two_wave[batch={counter}] n={n} n_anchor={n_anchor} "
+                f"wave1_var={wave1_var:.4f} explore={explore}",
+                flush=True,
+            )
+        return outputs
+
+    def _wave1_low_variance(self, wave1: list, config) -> tuple:
+        """Return (explore: bool, variance: float) for the wave-1 group.
+
+        Pulls a per-rollout scalar (``accuracy`` from reward_extra_info, or the
+        blended ``reward_score``), computes population variance, and decides
+        whether wave-2 should explore: variance <= variance_threshold AND
+        mean <= explore_max_mean. Fail-safe: drop aborted / missing-score
+        rollouts; if fewer than 2 valid scores remain, treat the group as
+        high-variance (do NOT explore) — never crash, never hang.
+        """
+        metric = str(getattr(config.exploration, "variance_metric", "accuracy"))
+        threshold = float(getattr(config.exploration, "variance_threshold", 0.0))
+        explore_max_mean = float(getattr(config.exploration, "explore_max_mean", 1.0))
+
+        scores = []
+        for o in wave1:
+            # partial_rollout aborts may carry no usable score; filter them.
+            if getattr(o, "stop_reason", None) in ("aborted", "abort"):
+                continue
+            if metric == "reward":
+                s = getattr(o, "reward_score", None)
+            else:
+                info = getattr(o, "extra_fields", None) or {}
+                rei = info.get("reward_extra_info")
+                s = rei.get("accuracy") if isinstance(rei, dict) else None
+            if s is None:
+                continue
+            try:
+                scores.append(float(s))
+            except (TypeError, ValueError):
+                continue
+
+        if len(scores) < 2:
+            return False, 0.0
+        mean = sum(scores) / len(scores)
+        var = sum((x - mean) ** 2 for x in scores) / len(scores)  # population variance
+        explore = bool(var <= threshold and mean <= explore_max_mean)
+        return explore, var
 
     async def _run_agent_loop(
         self,

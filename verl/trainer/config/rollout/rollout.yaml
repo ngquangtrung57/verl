@@ -236,6 +236,32 @@ exploration:
   # Independent of `seed` (which governs the in-LP perturb_prob gate).
   selection_seed: null
 
+  # two-wave variance-targeted exploration. Defaults preserve legacy behavior:
+  # two_wave_enable=false => the existing per-prompt random-gate path runs
+  # byte-identical (zero overhead). When true, each TRAINING prompt's n rollouts
+  # split into wave-1 anchors [0, n_anchor) (NEVER explored) and wave-2
+  # [n_anchor, n); wave-2 is explored for ALL of wave-2 iff wave-1 reward
+  # variance is low (degenerate group => no GRPO gradient). Validation never
+  # triggers two-wave.
+  two_wave_enable: false
+
+  # wave-1 share of rollout.n. n_anchor = clamp(round(n*anchor_fraction), 1, n-1),
+  # so wave-1 and wave-2 are each always non-empty. n=8, 0.5 => 4 anchor / 4 cond.
+  anchor_fraction: 0.5
+
+  # explore wave-2 iff wave-1 variance <= this. 0.0 => only when all wave-1
+  # scores are identical (fully degenerate group: all-correct OR all-wrong).
+  variance_threshold: 0.0
+
+  # per-rollout scalar used for the wave-1 variance/mean: "accuracy" reads
+  # reward_extra_info["accuracy"]; "reward" reads the blended reward_score.
+  variance_metric: "accuracy"
+
+  # explore wave-2 only if wave-1 mean <= this (AND variance is low). 1.0 =>
+  # explore regardless of mean (all-correct groups eligible too). Set <1.0
+  # (e.g. 0.5) in an A/B arm to skip all-correct groups with no code change.
+  explore_max_mean: 1.0
+
 # Multi-turn tool config.
 multi_turn:
 

@@ -102,6 +102,17 @@ class ExplorationConfig(BaseConfig):
     deterministic: bool = False            # False = stochastic perturb_prob gate (v1)
     mask_from_loss: bool = False           # False = forced tokens contribute to PG (v1)
     selection_seed: Optional[int] = None   # RNG seed for per-prompt Bernoulli; None = nondeterministic
+    # two-wave variance-targeted exploration. Defaults preserve legacy behavior:
+    # two_wave_enable=False => the existing per-prompt random-gate path runs
+    # byte-identical. When enabled, each TRAINING prompt's n rollouts split into
+    # wave-1 anchors [0, n_anchor) (NEVER explored) and wave-2 [n_anchor, n); wave-2
+    # is explored for ALL of wave-2 iff wave-1 reward variance is low (degenerate
+    # group with no GRPO gradient). Validation is never affected.
+    two_wave_enable: bool = False          # master gate; False => legacy path byte-identical
+    anchor_fraction: float = 0.5           # wave-1 share of n (n=8 => 4 anchor / 4 conditional)
+    variance_threshold: float = 0.0        # explore wave-2 iff wave1 var <= this (0 => all-identical)
+    variance_metric: str = "accuracy"      # "accuracy" | "reward" — per-rollout scalar for variance
+    explore_max_mean: float = 1.0          # explore only if wave1 mean <= this (1.0 => regardless of mean)
 
 
 @dataclass
