@@ -1024,4 +1024,79 @@ class FullyAsyncTrainer(SeparateRayPPOTrainer):
             except Exception:
                 pass
 
+        # two-wave group-composition + exploration-effect diagnostics (the
+        # ``__tw_*`` passive arrays from _two_wave_group_stats). Values are constant
+        # within a prompt and every prompt contributes equal n rollouts, so an
+        # output-level mean == a per-group mean and masked output-level ratios ==
+        # per-group conditional shares. NOTE: the legacy rvrl/score_* and
+        # rvrl/response_length_* buckets are INVERTED under two-wave (legacy
+        # "explore"=ordinals<k_explore=wave-1 NORMAL; "anchor"=wave-2 EXPLORED) —
+        # the rvrl/two_wave/* metrics here are correctly labeled (wave-1 = normal
+        # anchor, wave-2 = the conditionally-explored half).
+        if "__tw_all_wrong__" in ntb:
+            try:
+                def _tw_bool(key):
+                    return np.asarray([bool(x) for x in ntb[key]], dtype=bool) if key in ntb else None
+
+                def _tw_float(key):
+                    return np.asarray([float(x) for x in ntb[key]], dtype=float) if key in ntb else None
+
+                ac = _tw_bool("__tw_all_correct__")
+                aw = _tw_bool("__tw_all_wrong__")
+                mx = _tw_bool("__tw_mixed__")
+                trig = _tw_bool("__tw_triggered__")
+                if ac is not None and ac.size > 0:
+                    # Group composition over ALL prompts (answers "how much do
+                    # all-correct vs all-wrong vs mixed groups account for").
+                    rvrl["rvrl/two_wave/all_correct_frac"] = float(ac.mean())
+                    rvrl["rvrl/two_wave/all_wrong_frac"] = float(aw.mean())
+                    rvrl["rvrl/two_wave/mixed_frac"] = float(mx.mean())
+                    if trig is not None:
+                        n_trig = int(trig.sum())
+                        if n_trig > 0:
+                            # Composition of the TRIGGERED (explored) subset.
+                            rvrl["rvrl/two_wave/triggered_all_wrong_share"] = float((aw & trig).sum() / n_trig)
+                            rvrl["rvrl/two_wave/triggered_all_correct_share"] = float((ac & trig).sum() / n_trig)
+                            vm = _tw_bool("__tw_var_manufactured__")
+                            if vm is not None:
+                                # Of the triggered groups, how often exploration
+                                # actually broke degeneracy (revived the gradient).
+                                rvrl["rvrl/two_wave/variance_manufactured_frac"] = float((vm & trig).sum() / n_trig)
+                        # Conditional crack/break shares.
+                        naw_trig = int((aw & trig).sum())
+                        if naw_trig > 0:
+                            cracked = _tw_bool("__tw_cracked_all_wrong__")
+                            if cracked is not None:
+                                rvrl["rvrl/two_wave/cracked_all_wrong_share"] = float(
+                                    (cracked & aw & trig).sum() / naw_trig
+                                )
+                        nac_trig = int((ac & trig).sum())
+                        if nac_trig > 0:
+                            broke = _tw_bool("__tw_broke_all_correct__")
+                            if broke is not None:
+                                rvrl["rvrl/two_wave/broke_all_correct_share"] = float(
+                                    (broke & ac & trig).sum() / nac_trig
+                                )
+                # Accuracy means + correctly-labeled exploration effect.
+                w1a = _tw_float("__tw_w1_acc__")
+                w2a = _tw_float("__tw_w2_acc__")
+                gva = _tw_float("__tw_group_var_after__")
+                if w1a is not None and w1a.size > 0:
+                    rvrl["rvrl/two_wave/wave1_acc_mean"] = float(w1a.mean())
+                if w2a is not None and w2a.size > 0:
+                    rvrl["rvrl/two_wave/wave2_acc_mean"] = float(w2a.mean())
+                if (
+                    trig is not None and bool(trig.any())
+                    and w1a is not None and w2a is not None
+                    and w1a.size == trig.size and w2a.size == trig.size
+                ):
+                    # wave-2 (explored) minus wave-1 (normal) accuracy on triggered
+                    # groups: NEGATIVE = exploration perturbs solved groups down to
+                    # inject variance; POSITIVE = exploration rescues hard groups.
+                    rvrl["rvrl/two_wave/explore_acc_delta"] = float(w2a[trig].mean() - w1a[trig].mean())
+                if gva is not None and trig is not None and bool(trig.any()) and gva.size == trig.size:
+                    rvrl["rvrl/two_wave/group_var_after_triggered_mean"] = float(gva[trig].mean())
+            except Exception:
+                pass
+
         metrics.update(rvrl)

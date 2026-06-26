@@ -701,17 +701,27 @@ class AgentLoopWorker:
         outputs = list(wave1) + list(wave2)
         # Passive per-rollout metadata (constant within the prompt). Auto-flows
         # into non_tensor_batch via _postprocess's all-keys union; consumed by the
-        # trainer's rvrl/two_wave_* metrics. Baseline runs never see these keys.
+        # trainer's rvrl/two_wave* metrics. Baseline runs never see these keys.
+        stats = self._two_wave_group_stats(wave1, wave2, explore, config)
         for o in outputs:
             o.extra_fields["__two_wave_explored__"] = bool(explore)
             o.extra_fields["__wave1_var__"] = float(wave1_var)
+            for _k, _v in stats.items():
+                o.extra_fields[_k] = _v
 
         counter = globals().get("_RVRL_TWO_WAVE_PRINT_COUNTER", 0)
         globals()["_RVRL_TWO_WAVE_PRINT_COUNTER"] = counter + 1
         if counter % 20 == 0:
+            _cls = (
+                "ALL_CORRECT" if stats["__tw_all_correct__"]
+                else "ALL_WRONG" if stats["__tw_all_wrong__"]
+                else "MIXED"
+            )
             print(
                 f"[rvrl-debug] two_wave[batch={counter}] n={n} n_anchor={n_anchor} "
-                f"wave1_var={wave1_var:.4f} explore={explore}",
+                f"wave1_var={wave1_var:.4f} explore={explore} group={_cls} "
+                f"var_after={stats['__tw_group_var_after__']:.4f} "
+                f"manufactured={stats['__tw_var_manufactured__']}",
                 flush=True,
             )
         return outputs
@@ -754,6 +764,80 @@ class AgentLoopWorker:
         var = sum((x - mean) ** 2 for x in scores) / len(scores)  # population variance
         explore = bool(var <= threshold and mean <= explore_max_mean)
         return explore, var
+
+    def _two_wave_group_stats(self, wave1: list, wave2: list, explored: bool, config) -> dict:
+        """Passive per-group two-wave diagnostics (pure-python, no numpy).
+
+        Returns a flat dict of scalars/bools (constant within the prompt) that the
+        dispatcher stamps onto every output; the trainer aggregates them into
+        ``rvrl/two_wave/*`` metrics. Purpose: full visibility into WHICH groups the
+        variance gate fires on (all-correct vs all-wrong vs mixed), and whether the
+        wave-2 exploration actually manufactures variance / cracks a degenerate
+        group — i.e. whether the targeted exploration is restoring a GRPO gradient.
+
+        A rollout is "correct" iff its scalar > 0.5 (MC tasks score 0/1; fractional
+        rewards still bucket sensibly). Fail-safe: aborted / missing-score rollouts
+        are dropped, mirroring ``_wave1_low_variance`` (never crash, never hang).
+        """
+        metric = str(getattr(config.exploration, "variance_metric", "accuracy"))
+
+        def _scalar(o):
+            if getattr(o, "stop_reason", None) in ("aborted", "abort"):
+                return None
+            if metric == "reward":
+                s = getattr(o, "reward_score", None)
+            else:
+                info = getattr(o, "extra_fields", None) or {}
+                rei = info.get("reward_extra_info")
+                s = rei.get("accuracy") if isinstance(rei, dict) else None
+            if s is None:
+                return None
+            try:
+                return float(s)
+            except (TypeError, ValueError):
+                return None
+
+        def _mean(xs):
+            return sum(xs) / len(xs) if xs else 0.0
+
+        def _var(xs):
+            if len(xs) < 2:
+                return 0.0
+            m = _mean(xs)
+            return sum((x - m) ** 2 for x in xs) / len(xs)  # population variance
+
+        w1 = [s for s in (_scalar(o) for o in wave1) if s is not None]
+        w2 = [s for s in (_scalar(o) for o in wave2) if s is not None]
+        alls = w1 + w2
+
+        w1_mean = _mean(w1)
+        w1_var = _var(w1)
+        # Classify the WHOLE population (not just triggered) by the wave-1 group.
+        degenerate = len(w1) >= 2 and w1_var <= 1e-9
+        all_correct = bool(degenerate and w1_mean >= 0.5)
+        all_wrong = bool(degenerate and w1_mean < 0.5)
+        mixed = bool(not degenerate)
+
+        group_var_after = _var(alls)  # variance of the FULL n-group after both waves
+        triggered = bool(explored)
+        # Did wave-2 exploration actually break the degenerate group (revive grad)?
+        var_manufactured = bool(triggered and group_var_after > 1e-9)
+        # Directionality on triggered groups:
+        cracked_all_wrong = bool(triggered and all_wrong and any(s > 0.5 for s in w2))
+        broke_all_correct = bool(triggered and all_correct and any(s <= 0.5 for s in w2))
+
+        return {
+            "__tw_all_correct__": all_correct,
+            "__tw_all_wrong__": all_wrong,
+            "__tw_mixed__": mixed,
+            "__tw_triggered__": triggered,
+            "__tw_var_manufactured__": var_manufactured,
+            "__tw_group_var_after__": float(group_var_after),
+            "__tw_cracked_all_wrong__": cracked_all_wrong,
+            "__tw_broke_all_correct__": broke_all_correct,
+            "__tw_w1_acc__": float(w1_mean),
+            "__tw_w2_acc__": float(_mean(w2)),
+        }
 
     async def _run_agent_loop(
         self,

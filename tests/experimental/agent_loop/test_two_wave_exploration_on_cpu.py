@@ -74,7 +74,7 @@ _AGENT_LOOP_SRC = os.path.join(
     _REPO_ROOT, "verl", "experimental", "agent_loop", "agent_loop.py"
 )
 
-_METHOD_NAMES = ("_dispatch_two_wave", "_wave1_low_variance")
+_METHOD_NAMES = ("_dispatch_two_wave", "_wave1_low_variance", "_two_wave_group_stats")
 
 
 def _load_methods_from_source() -> dict[str, Any]:
@@ -170,6 +170,7 @@ class FakeWorker:
     # Bind the verbatim engine methods.
     _dispatch_two_wave = _REAL_METHODS["_dispatch_two_wave"]
     _wave1_low_variance = _REAL_METHODS["_wave1_low_variance"]
+    _two_wave_group_stats = _REAL_METHODS["_two_wave_group_stats"]
 
     def __init__(self, accuracies: list[float | None], metric: str = "accuracy"):
         self._accuracies = accuracies
@@ -459,6 +460,105 @@ def test_wave1_low_variance_explore_max_mean_gate():
     explore_lo, var_lo = worker._wave1_low_variance(_wave1_outputs([0.0, 0.0, 0.0, 0.0]), config)
     assert explore_lo is True
     assert var_lo == 0.0
+
+
+# --------------------------------------------------------------------------- #
+# _two_wave_group_stats: group classification + exploration-effect diagnostics.
+# --------------------------------------------------------------------------- #
+def test_group_stats_all_correct_broken_by_wave2():
+    """Degenerate all-correct wave-1; wave-2 (explored) finds a wrong => broke + variance manufactured."""
+    worker = FakeWorker(accuracies=[])
+    config = _make_config()
+    w1 = _wave1_outputs([1.0, 1.0, 1.0, 1.0])
+    w2 = _wave1_outputs([1.0, 0.0, 1.0, 1.0])  # one wrong introduced
+    s = worker._two_wave_group_stats(w1, w2, explored=True, config=config)
+    assert s["__tw_all_correct__"] is True
+    assert s["__tw_all_wrong__"] is False
+    assert s["__tw_mixed__"] is False
+    assert s["__tw_triggered__"] is True
+    assert s["__tw_group_var_after__"] > 0.0
+    assert s["__tw_var_manufactured__"] is True
+    assert s["__tw_broke_all_correct__"] is True
+    assert s["__tw_cracked_all_wrong__"] is False
+    assert s["__tw_w1_acc__"] == 1.0
+    assert s["__tw_w2_acc__"] == pytest.approx(0.75)
+
+
+def test_group_stats_all_wrong_cracked_by_wave2():
+    """Degenerate all-wrong wave-1; wave-2 finds a correct => cracked + variance manufactured."""
+    worker = FakeWorker(accuracies=[])
+    config = _make_config()
+    w1 = _wave1_outputs([0.0, 0.0, 0.0, 0.0])
+    w2 = _wave1_outputs([0.0, 0.0, 1.0, 0.0])  # one correct discovered
+    s = worker._two_wave_group_stats(w1, w2, explored=True, config=config)
+    assert s["__tw_all_wrong__"] is True
+    assert s["__tw_all_correct__"] is False
+    assert s["__tw_triggered__"] is True
+    assert s["__tw_var_manufactured__"] is True
+    assert s["__tw_cracked_all_wrong__"] is True
+    assert s["__tw_broke_all_correct__"] is False
+    assert s["__tw_w1_acc__"] == 0.0
+    assert s["__tw_w2_acc__"] == pytest.approx(0.25)
+
+
+def test_group_stats_all_correct_robust_no_manufacture():
+    """All-correct wave-1 AND wave-2 stays all-correct => no variance manufactured (self-limiting)."""
+    worker = FakeWorker(accuracies=[])
+    config = _make_config()
+    w1 = _wave1_outputs([1.0, 1.0, 1.0, 1.0])
+    w2 = _wave1_outputs([1.0, 1.0, 1.0, 1.0])  # robustly solved: perturbation changes nothing
+    s = worker._two_wave_group_stats(w1, w2, explored=True, config=config)
+    assert s["__tw_all_correct__"] is True
+    assert s["__tw_group_var_after__"] == 0.0
+    assert s["__tw_var_manufactured__"] is False
+    assert s["__tw_broke_all_correct__"] is False
+
+
+def test_group_stats_mixed_not_triggered():
+    """Mixed wave-1 => mixed True, not triggered (explored False), nothing manufactured."""
+    worker = FakeWorker(accuracies=[])
+    config = _make_config()
+    w1 = _wave1_outputs([1.0, 0.0, 1.0, 0.0])
+    w2 = _wave1_outputs([1.0, 1.0, 0.0, 0.0])
+    s = worker._two_wave_group_stats(w1, w2, explored=False, config=config)
+    assert s["__tw_mixed__"] is True
+    assert s["__tw_all_correct__"] is False
+    assert s["__tw_all_wrong__"] is False
+    assert s["__tw_triggered__"] is False
+    assert s["__tw_var_manufactured__"] is False
+    assert s["__tw_cracked_all_wrong__"] is False
+    assert s["__tw_broke_all_correct__"] is False
+
+
+def test_group_stats_aborted_rollouts_filtered():
+    """Aborted wave-2 rollouts are dropped from the wave-2 accuracy / crack check."""
+    worker = FakeWorker(accuracies=[])
+    config = _make_config()
+    w1 = _wave1_outputs([0.0, 0.0, 0.0, 0.0])
+    # The only 'correct' wave-2 rollout is aborted -> must NOT count as a crack.
+    w2 = _wave1_outputs([0.0, 1.0, 0.0, 0.0], aborted_mask=[False, True, False, False])
+    s = worker._two_wave_group_stats(w1, w2, explored=True, config=config)
+    assert s["__tw_all_wrong__"] is True
+    assert s["__tw_cracked_all_wrong__"] is False  # the correct one was aborted
+    assert s["__tw_w2_acc__"] == 0.0
+
+
+def test_dispatch_stamps_group_stats_keys():
+    """End-to-end: _dispatch_two_wave stamps the __tw_* diagnostic keys on every output."""
+    worker = FakeWorker(accuracies=[1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0])
+    config = _make_config()
+    outputs = asyncio.run(_run_dispatch(worker, n=8, config=config))
+    required = {
+        "__tw_all_correct__", "__tw_all_wrong__", "__tw_mixed__", "__tw_triggered__",
+        "__tw_var_manufactured__", "__tw_group_var_after__", "__tw_cracked_all_wrong__",
+        "__tw_broke_all_correct__", "__tw_w1_acc__", "__tw_w2_acc__",
+    }
+    for o in outputs:
+        assert required.issubset(o.extra_fields.keys())
+    # wave-1 all-correct, wave-2 has a wrong => broke + manufactured.
+    assert outputs[0].extra_fields["__tw_all_correct__"] is True
+    assert outputs[0].extra_fields["__tw_var_manufactured__"] is True
+    assert outputs[0].extra_fields["__tw_broke_all_correct__"] is True
 
 
 if __name__ == "__main__":
