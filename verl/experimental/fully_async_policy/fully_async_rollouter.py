@@ -847,6 +847,13 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
             # Similar to _prepare_generate_batch: Separate data
             full_batch = prepare_single_generation_data(batch_dict, self.config)
 
+            # Monotonic per-prompt ordinal, consumed by the two-wave toggle (exploration v3).
+            # Deliberately NOT meta_info["global_steps"]: on the other pipelines that key is the
+            # TRAINING step, and trajectory_info["step"] must keep that meaning. self.global_steps
+            # here increments once per prompt fed, never resets across epochs, and is rescaled
+            # deterministically on resume, which is exactly what a duty-cycle toggle needs.
+            full_batch.meta_info["rvrl_prompt_ordinal"] = int(self.global_steps)
+
             sample_id = f"sample_{epoch}_{self.global_steps}"
 
             rollout_sample = RolloutSample(

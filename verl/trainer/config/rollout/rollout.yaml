@@ -262,6 +262,31 @@ exploration:
   # (e.g. 0.5) in an A/B arm to skip all-correct groups with no code change.
   explore_max_mean: 1.0
 
+  # v3 two-wave TOGGLE (duty-cycled strategy). false => every prompt runs the
+  # two-wave strategy, byte-identical to v2. true => the STRATEGY runs only on
+  # prompts whose ordinal satisfies (ordinal % period == phase); all other
+  # prompts take a plain-GRPO path with no wave split and no exploration stamp.
+  #
+  # The toggle gates the STRATEGY, not the exploration. Inside a strategy-on
+  # prompt the explore decision is unchanged and still driven by wave-1
+  # variance, so a strategy-on prompt whose wave-1 has HIGH variance explores
+  # nothing -- exactly as under v2.
+  #
+  # Requires two_wave_enable=true. Requires the rollouter to stamp
+  # meta_info["rvrl_prompt_ordinal"]; the dispatcher raises if it is missing
+  # rather than silently reverting to v2.
+  two_wave_toggle_enable: false
+
+  # Strategy runs on 1 of every N prompts. 1 => every prompt (identical to v2).
+  # 2 => alternate. At 128 prompts/step and ~80% degenerate groups, period 2
+  # takes explored groups from ~102 to ~51 per step. 3 => ~27%, 4 => ~20%.
+  two_wave_toggle_period: 2
+
+  # Which residue is ON: strategy runs iff (ordinal % period == phase % period).
+  # Taken modulo period, so any non-negative value is valid. 1 => the first
+  # prompt of a run (ordinal 1) runs the strategy.
+  two_wave_toggle_phase: 1
+
 # Multi-turn tool config.
 multi_turn:
 

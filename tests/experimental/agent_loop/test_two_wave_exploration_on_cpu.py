@@ -74,7 +74,12 @@ _AGENT_LOOP_SRC = os.path.join(
     _REPO_ROOT, "verl", "experimental", "agent_loop", "agent_loop.py"
 )
 
-_METHOD_NAMES = ("_dispatch_two_wave", "_wave1_low_variance", "_two_wave_group_stats")
+_METHOD_NAMES = (
+    "_dispatch_two_wave",
+    "_wave1_low_variance",
+    "_two_wave_group_stats",
+    "_two_wave_strategy_on",  # v3 toggle; called via self. from _dispatch_two_wave
+)
 
 
 def _load_methods_from_source() -> dict[str, Any]:
@@ -148,13 +153,18 @@ class _StubOutput:
 class FakeBatch:
     """Stand-in for DataProto: only ``len()`` and ``non_tensor_batch`` are used."""
 
-    def __init__(self, n: int):
+    def __init__(self, n: int, prompt_ordinal: int | None = None):
         self._n = n
         # make_task pulls per-ordinal kwargs from non_tensor_batch (skipping
         # __do_sample__). Keep one harmless object key so the dict-comp runs.
         self.non_tensor_batch: dict[str, Any] = {
             "agent_name": ["single_turn_agent"] * n,
         }
+        # v3: the toggle reads the per-prompt ordinal from meta_info. Omitted
+        # (empty dict) => the dispatcher must raise when the toggle is enabled.
+        self.meta_info: dict[str, Any] = {}
+        if prompt_ordinal is not None:
+            self.meta_info["rvrl_prompt_ordinal"] = prompt_ordinal
 
     def __len__(self) -> int:
         return self._n
@@ -171,6 +181,7 @@ class FakeWorker:
     _dispatch_two_wave = _REAL_METHODS["_dispatch_two_wave"]
     _wave1_low_variance = _REAL_METHODS["_wave1_low_variance"]
     _two_wave_group_stats = _REAL_METHODS["_two_wave_group_stats"]
+    _two_wave_strategy_on = _REAL_METHODS["_two_wave_strategy_on"]
 
     def __init__(self, accuracies: list[float | None], metric: str = "accuracy"):
         self._accuracies = accuracies
@@ -209,6 +220,10 @@ def _make_config(**overrides) -> SimpleNamespace:
         variance_metric="accuracy",
         explore_max_mean=1.0,
         prompt_exploration_prob=1.0,
+        # v3 toggle. Defaults reproduce v2 exactly.
+        two_wave_toggle_enable=False,
+        two_wave_toggle_period=2,
+        two_wave_toggle_phase=1,
     )
     for k, v in overrides.items():
         setattr(exploration, k, v)
@@ -220,8 +235,8 @@ def _has_explore_stamp(params: dict[str, Any]) -> bool:
     return bool(extra.get("rvrl_exploration"))
 
 
-async def _run_dispatch(worker: FakeWorker, n: int, config) -> list:
-    batch = FakeBatch(n)
+async def _run_dispatch(worker: FakeWorker, n: int, config, prompt_ordinal: int | None = None) -> list:
+    batch = FakeBatch(n, prompt_ordinal=prompt_ordinal)
     trajectory_info = _make_trajectory_info(n)
     traced_indices: set = set()
     sampling_params = {"temperature": 1.0, "top_p": 1.0}
@@ -559,6 +574,121 @@ def test_dispatch_stamps_group_stats_keys():
     assert outputs[0].extra_fields["__tw_all_correct__"] is True
     assert outputs[0].extra_fields["__tw_var_manufactured__"] is True
     assert outputs[0].extra_fields["__tw_broke_all_correct__"] is True
+
+
+# --------------------------------------------------------------------------- #
+# F6: exploration v3 -- the two-wave TOGGLE.
+#
+# The toggle gates the STRATEGY, not the exploration. Strategy ON => the v2
+# variance rule decides (so high variance still explores nothing). Strategy OFF
+# => plain GRPO: no wave split, no exploration stamp.
+# --------------------------------------------------------------------------- #
+
+_ALL_CORRECT_8 = [1.0] * 8
+_MIXED_W1_8 = [1.0, 0.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0]
+
+
+def _toggle_cfg(**kw):
+    base = dict(two_wave_toggle_enable=True, two_wave_toggle_period=2, two_wave_toggle_phase=1)
+    base.update(kw)
+    return _make_config(**base)
+
+
+def test_toggle_disabled_matches_v2():
+    """Back-compat proof: toggle off => decisions identical to v2, ordinal ignored."""
+    for accs, expect_stamp in ((_ALL_CORRECT_8, True), (_MIXED_W1_8, False)):
+        worker = FakeWorker(accs)
+        outputs = asyncio.run(_run_dispatch(worker, 8, _make_config(), prompt_ordinal=None))
+        for i in range(4):
+            assert not _has_explore_stamp(worker.recorded[i])
+        for i in range(4, 8):
+            assert _has_explore_stamp(worker.recorded[i]) is expect_stamp
+        assert outputs[0].extra_fields["__two_wave_explored__"] is expect_stamp
+        assert outputs[0].extra_fields["__tw_strategy_on__"] is True
+
+
+@pytest.mark.parametrize("ordinal", [0, 1, 2, 3, 17, 128])
+def test_toggle_period_1_is_v2(ordinal):
+    """period=1 => the strategy runs on every prompt, whatever the ordinal."""
+    worker = FakeWorker(_ALL_CORRECT_8)
+    outputs = asyncio.run(
+        _run_dispatch(worker, 8, _toggle_cfg(two_wave_toggle_period=1), prompt_ordinal=ordinal)
+    )
+    assert outputs[0].extra_fields["__tw_strategy_on__"] is True
+    assert all(_has_explore_stamp(worker.recorded[i]) for i in range(4, 8))
+
+
+@pytest.mark.parametrize(
+    "ordinal,strategy_on",
+    [(1, True), (2, False), (3, True), (4, False), (5, True), (100, False), (101, True)],
+)
+def test_toggle_period_2_alternates(ordinal, strategy_on):
+    """period=2 phase=1 => odd ordinals run the strategy, even ones do not."""
+    worker = FakeWorker(_ALL_CORRECT_8)
+    outputs = asyncio.run(_run_dispatch(worker, 8, _toggle_cfg(), prompt_ordinal=ordinal))
+    assert outputs[0].extra_fields["__tw_strategy_on__"] is strategy_on
+    # wave-1 is degenerate, so the stamp tracks the toggle exactly here.
+    assert all(_has_explore_stamp(worker.recorded[i]) is strategy_on for i in range(4, 8))
+
+
+def test_toggle_off_is_plain_grpo_even_when_degenerate():
+    """Strategy OFF + fully degenerate wave-1 => NO ordinal carries a stamp."""
+    worker = FakeWorker(_ALL_CORRECT_8)
+    outputs = asyncio.run(_run_dispatch(worker, 8, _toggle_cfg(), prompt_ordinal=2))
+    assert all(not _has_explore_stamp(worker.recorded[i]) for i in range(8))
+    assert outputs[0].extra_fields["__two_wave_explored__"] is False
+    assert outputs[0].extra_fields["__tw_strategy_on__"] is False
+    assert outputs[0].extra_fields["__tw_triggered__"] is False
+
+
+def test_toggle_on_but_high_variance_explores_nothing():
+    """The user's explicit case: the strategy ran, and the variance rule declined."""
+    worker = FakeWorker(_MIXED_W1_8)
+    outputs = asyncio.run(_run_dispatch(worker, 8, _toggle_cfg(), prompt_ordinal=1))
+    assert outputs[0].extra_fields["__tw_strategy_on__"] is True
+    assert all(not _has_explore_stamp(worker.recorded[i]) for i in range(8))
+    assert outputs[0].extra_fields["__two_wave_explored__"] is False
+    assert outputs[0].extra_fields["__wave1_var__"] > 0.0
+
+
+def test_toggle_off_still_reports_observation_stats():
+    """Strategy-off prompts keep full telemetry, so the v2 counterfactual is computable."""
+    on = asyncio.run(_run_dispatch(FakeWorker(_ALL_CORRECT_8), 8, _toggle_cfg(), prompt_ordinal=1))
+    off = asyncio.run(_run_dispatch(FakeWorker(_ALL_CORRECT_8), 8, _toggle_cfg(), prompt_ordinal=2))
+    # Degeneracy is measured on BOTH branches -- that is what makes
+    # rvrl/two_wave/suppressed_by_toggle_share meaningful.
+    for outs in (on, off):
+        assert outs[0].extra_fields["__tw_all_correct__"] is True
+        assert outs[0].extra_fields["__wave1_var__"] == 0.0
+    assert off[0].extra_fields["__tw_triggered__"] is False
+    assert on[0].extra_fields["__tw_triggered__"] is True
+
+
+def test_toggle_branches_stamp_identical_key_sets():
+    """INVARIANT: a key on one branch and not the other breaks the trainer's concat."""
+    on = asyncio.run(_run_dispatch(FakeWorker(_ALL_CORRECT_8), 8, _toggle_cfg(), prompt_ordinal=1))
+    off = asyncio.run(_run_dispatch(FakeWorker(_ALL_CORRECT_8), 8, _toggle_cfg(), prompt_ordinal=2))
+    assert set(on[0].extra_fields.keys()) == set(off[0].extra_fields.keys())
+    for outs in (on, off):
+        keys = set(outs[0].extra_fields.keys())
+        assert all(set(o.extra_fields.keys()) == keys for o in outs)
+
+
+def test_toggle_raises_when_ordinal_missing():
+    """Fail loud: a missing ordinal must not silently degrade the run to v2."""
+    worker = FakeWorker(_ALL_CORRECT_8)
+    with pytest.raises(RuntimeError, match="rvrl_prompt_ordinal"):
+        asyncio.run(_run_dispatch(worker, 8, _toggle_cfg(), prompt_ordinal=None))
+
+
+def test_strategy_on_helper_phase_wraps():
+    """phase is taken modulo period, so an out-of-range phase is still valid."""
+    worker = FakeWorker(_ALL_CORRECT_8)
+    cfg = _toggle_cfg(two_wave_toggle_period=3, two_wave_toggle_phase=7)  # 7 % 3 == 1
+    assert worker._two_wave_strategy_on(1, cfg) is True
+    assert worker._two_wave_strategy_on(4, cfg) is True
+    assert worker._two_wave_strategy_on(2, cfg) is False
+    assert worker._two_wave_strategy_on(3, cfg) is False
 
 
 if __name__ == "__main__":

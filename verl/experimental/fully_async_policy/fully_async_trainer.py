@@ -772,6 +772,13 @@ class FullyAsyncTrainer(SeparateRayPPOTrainer):
             trainer-side per-rollout-bucket slicing using ``__rollout_n__``
             (explore: rollout_n < k_explore; anchor: >= k_explore).
 
+            WARNING: those ``rvrl/score_*`` / ``rvrl/response_length_*`` buckets
+            are INVERTED under two-wave, where ordinals < n_anchor are wave-1 and
+            are NEVER explored. They are also merely misaligned (not cleanly
+            inverted) whenever k_explore != n_anchor, since n_anchor derives from
+            anchor_fraction. Use the ``rvrl/two_wave/*`` keys instead; those are
+            correctly labelled. See the note at the ``__tw_*`` block below.
+
         Failures in either path are logged and swallowed -- never crash the
         trainer over a missing metric.
         """
@@ -1051,6 +1058,24 @@ class FullyAsyncTrainer(SeparateRayPPOTrainer):
                     rvrl["rvrl/two_wave/all_correct_frac"] = float(ac.mean())
                     rvrl["rvrl/two_wave/all_wrong_frac"] = float(aw.mean())
                     rvrl["rvrl/two_wave/mixed_frac"] = float(mx.mean())
+                    # v3 toggle telemetry. Absent under v2 (the key is never stamped
+                    # by a build without the toggle), so v2 dashboards are unchanged.
+                    on = _tw_bool("__tw_strategy_on__")
+                    if on is not None and on.size > 0:
+                        # Should sit at ~1/two_wave_toggle_period. The direct check
+                        # that the toggle is live and at the configured duty cycle.
+                        rvrl["rvrl/two_wave/strategy_on_frac"] = float(on.mean())
+                        n_on = int(on.sum())
+                        if n_on > 0 and trig is not None:
+                            # Degeneracy rate among strategy-on prompts.
+                            rvrl["rvrl/two_wave/explored_frac_when_on"] = float((trig & on).sum() / n_on)
+                        # THE COUNTERFACTUAL: degenerate prompts that v2 would have
+                        # explored and v3 did not. 0.0 under v2 by construction;
+                        # ~1 - 1/period under v3.
+                        deg = ac | aw
+                        n_deg = int(deg.sum())
+                        if n_deg > 0:
+                            rvrl["rvrl/two_wave/suppressed_by_toggle_share"] = float((deg & ~on).sum() / n_deg)
                     if trig is not None:
                         n_trig = int(trig.sum())
                         if n_trig > 0:

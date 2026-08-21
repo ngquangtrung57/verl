@@ -113,6 +113,16 @@ class ExplorationConfig(BaseConfig):
     variance_threshold: float = 0.0        # explore wave-2 iff wave1 var <= this (0 => all-identical)
     variance_metric: str = "accuracy"      # "accuracy" | "reward" — per-rollout scalar for variance
     explore_max_mean: float = 1.0          # explore only if wave1 mean <= this (1.0 => regardless of mean)
+    # v3 two-wave TOGGLE. Defaults preserve v2 behavior: two_wave_toggle_enable=False
+    # => every prompt runs the two-wave strategy, byte-identical to v2. When enabled,
+    # the STRATEGY runs only on prompts whose ordinal satisfies (ordinal % period ==
+    # phase); every other prompt takes a plain-GRPO path -- no wave split, no
+    # exploration stamp. The toggle gates the STRATEGY, not the exploration: inside a
+    # strategy-on prompt the explore decision is unchanged and still driven by wave-1
+    # variance, so a strategy-on prompt with high wave-1 variance explores nothing.
+    two_wave_toggle_enable: bool = False   # master gate; False => v2 path byte-identical
+    two_wave_toggle_period: int = 2        # strategy runs on 1 of every N prompts; 1 => always (v2)
+    two_wave_toggle_phase: int = 1         # which residue is ON; 1 => the first prompt runs the strategy
 
 
 @dataclass
@@ -435,6 +445,24 @@ class RolloutConfig(BaseConfig):
                 raise ValueError(
                     "exploration.prompt_exploration_prob must be in [0, 1] "
                     f"(got {self.exploration.prompt_exploration_prob})"
+                )
+            # v3 toggle. phase is taken modulo period at use, so no upper bound is
+            # needed and period=1 stays valid with any phase.
+            if self.exploration.two_wave_toggle_period < 1:
+                raise ValueError(
+                    "exploration.two_wave_toggle_period must be >= 1 "
+                    f"(got {self.exploration.two_wave_toggle_period})"
+                )
+            if self.exploration.two_wave_toggle_phase < 0:
+                raise ValueError(
+                    "exploration.two_wave_toggle_phase must be >= 0 "
+                    f"(got {self.exploration.two_wave_toggle_phase})"
+                )
+            if self.exploration.two_wave_toggle_enable and not self.exploration.two_wave_enable:
+                raise ValueError(
+                    "exploration.two_wave_toggle_enable=true requires two_wave_enable=true "
+                    "(the toggle gates the two-wave strategy; there is no strategy to gate "
+                    "when two-wave is off)"
                 )
 
         if self.disaggregation.enabled and self.name != "sglang":

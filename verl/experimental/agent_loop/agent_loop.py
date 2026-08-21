@@ -705,18 +705,55 @@ class AgentLoopWorker:
                 self._run_agent_loop(sample_sampling_params, trajectory_info[i], trace=trace_this_sample, **kwargs)
             )
 
-        wave1 = await asyncio.gather(*[make_task(i, False) for i in range(n_anchor)])
-        explore, wave1_var = self._wave1_low_variance(wave1, config)
-        wave2 = await asyncio.gather(*[make_task(i, explore) for i in range(n_anchor, n)])
+        # v3: the toggle gates the STRATEGY, not the exploration. When the strategy
+        # is off this prompt takes a plain-GRPO path; when it is on, the explore
+        # decision below is unchanged and still owned by wave-1 variance.
+        prompt_ordinal = -1
+        strategy_on = True
+        if getattr(config.exploration, "two_wave_toggle_enable", False):
+            _ord = batch.meta_info.get("rvrl_prompt_ordinal", -1)
+            prompt_ordinal = -1 if _ord is None else int(_ord)
+            if prompt_ordinal < 0:
+                # Fail loud. Falling back to v2 here would produce a full run of v2
+                # results under a v3 experiment name -- the exact class of silently
+                # inert knob that already cost this repo a run (selection_seed=42).
+                raise RuntimeError(
+                    "exploration.two_wave_toggle_enable=true but "
+                    "meta_info['rvrl_prompt_ordinal'] is missing or negative "
+                    f"(got {_ord!r}). FullyAsyncRollouter._feed_samples must stamp it; "
+                    "without it the toggle would silently degrade to v2."
+                )
+            strategy_on = self._two_wave_strategy_on(prompt_ordinal, config)
+
+        if strategy_on:
+            wave1 = await asyncio.gather(*[make_task(i, False) for i in range(n_anchor)])
+            explore, wave1_var = self._wave1_low_variance(wave1, config)
+            wave2 = await asyncio.gather(*[make_task(i, explore) for i in range(n_anchor, n)])
+        else:
+            # Plain GRPO: one gather, no wave barrier, no exploration stamp anywhere.
+            # Reusing make_task(i, False) is what guarantees the stamp is absent.
+            _outs = await asyncio.gather(*[make_task(i, False) for i in range(n)])
+            wave1, wave2 = list(_outs[:n_anchor]), list(_outs[n_anchor:])
+            explore = False
+            # Observation only -- this split is nominal and gates nothing. These
+            # rollouts are clean and independent, so the first n_anchor of them are
+            # statistically a wave-1; measuring them keeps the composition metrics
+            # unbiased over the WHOLE population and makes the v2 counterfactual
+            # (suppressed_by_toggle_share) computable.
+            _, wave1_var = self._wave1_low_variance(wave1, config)
 
         outputs = list(wave1) + list(wave2)
         # Passive per-rollout metadata (constant within the prompt). Auto-flows
         # into non_tensor_batch via _postprocess's all-keys union; consumed by the
         # trainer's rvrl/two_wave* metrics. Baseline runs never see these keys.
+        # INVARIANT: both branches above stamp an IDENTICAL key set. A key present
+        # on some prompts and absent on others breaks the trainer's cross-prompt
+        # concat / metric aggregation.
         stats = self._two_wave_group_stats(wave1, wave2, explore, config)
         for o in outputs:
             o.extra_fields["__two_wave_explored__"] = bool(explore)
             o.extra_fields["__wave1_var__"] = float(wave1_var)
+            o.extra_fields["__tw_strategy_on__"] = bool(strategy_on)
             for _k, _v in stats.items():
                 o.extra_fields[_k] = _v
 
@@ -730,12 +767,32 @@ class AgentLoopWorker:
             )
             print(
                 f"[rvrl-debug] two_wave[batch={counter}] n={n} n_anchor={n_anchor} "
+                f"ordinal={prompt_ordinal} strategy_on={strategy_on} "
                 f"wave1_var={wave1_var:.4f} explore={explore} group={_cls} "
                 f"var_after={stats['__tw_group_var_after__']:.4f} "
                 f"manufactured={stats['__tw_var_manufactured__']}",
                 flush=True,
             )
         return outputs
+
+    def _two_wave_strategy_on(self, prompt_ordinal: int, config) -> bool:
+        """Whether the two-wave STRATEGY runs for this prompt (exploration v3).
+
+        Gates the strategy, not the exploration. A strategy-on prompt still
+        explores only when its wave-1 group is degenerate, so a strategy-on prompt
+        with high wave-1 variance explores nothing -- identical to v2. A
+        strategy-off prompt takes a plain-GRPO path: no wave split, no exploration.
+
+        Two independent ways to reproduce v2 exactly: two_wave_toggle_enable=False,
+        or two_wave_toggle_period=1.
+        """
+        if not getattr(config.exploration, "two_wave_toggle_enable", False):
+            return True  # v2: the strategy runs on every prompt
+        period = int(getattr(config.exploration, "two_wave_toggle_period", 2))
+        if period <= 1:
+            return True  # period 1 == v2
+        phase = int(getattr(config.exploration, "two_wave_toggle_phase", 1))
+        return (int(prompt_ordinal) % period) == (phase % period)
 
     def _wave1_low_variance(self, wave1: list, config) -> tuple:
         """Return (explore: bool, variance: float) for the wave-1 group.
