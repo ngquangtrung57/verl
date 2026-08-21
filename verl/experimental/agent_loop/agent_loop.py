@@ -303,6 +303,17 @@ class AgentLoopBase(ABC):
                     **self.apply_chat_template_kwargs,
                 ),
             )
+            # <think> prefill (opt-in: VERL_THINK_PREFILL=1) — force the assistant turn to open a
+            # think block so the graded format reward has variance to bootstrap from (base
+            # Qwen3-VL-Instruct never emits <think> on its own -> uniform format=0 -> no gradient).
+            # Guarded so a template that already emits <think> is not double-tagged. The reward side
+            # (rewards/vero_reward_wrapper.py) prepends the SAME string so the scored text
+            # reconstructs faithfully. Processor (VL) path only; the tokenizer-only branch below is
+            # never taken for Qwen3-VL.
+            if os.environ.get("VERL_THINK_PREFILL", "0") == "1":
+                _pf = os.environ.get("VERL_THINK_PREFILL_STR", "<think>")
+                if not raw_prompt.rstrip().endswith(_pf):
+                    raw_prompt = raw_prompt + _pf
 
             model_inputs = build_multimodal_processor_inputs(
                 self.processor,
