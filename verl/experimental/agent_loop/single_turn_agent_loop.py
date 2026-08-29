@@ -57,8 +57,15 @@ class SingleTurnAgentLoop(AgentLoopBase):
         # 3. generate sequences
         metrics = {}
         with simple_timer("generate_sequences", metrics):
+            # request_id here is ONLY the sticky-routing key for
+            # GlobalRequestLoadBalancer (workers/rollout/llm_server.py:75-91); the
+            # engine gets its own fresh uuid4 at llm_server.py:209. Passing the same
+            # key for every rollout of a prompt pins the group to one replica, so
+            # vLLM's prefix cache and EncoderCacheManager reuse the shared multimodal
+            # prefix instead of re-running the vision encoder n times. Falls back to a
+            # per-request uuid4 when no group key was supplied (old behaviour).
             output: TokenOutput = await self.server_manager.generate(
-                request_id=uuid4().hex,
+                request_id=kwargs.get("rvrl_group_key") or uuid4().hex,
                 prompt_ids=prompt_ids,
                 sampling_params=sampling_params,
                 image_data=images,

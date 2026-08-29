@@ -582,11 +582,10 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
                 *[s.get_exploration_stats.remote() for s in servers],
                 return_exceptions=True,
             )
+            from verl.workers.rollout.exploration import merge_lp_counters
             agg = {}
             for snap in stats_list:
-                if isinstance(snap, dict):
-                    for k, v in snap.items():
-                        agg[k] = agg.get(k, 0) + (v or 0)
+                merge_lp_counters(agg, snap)
             return agg
         except Exception:
             return {}

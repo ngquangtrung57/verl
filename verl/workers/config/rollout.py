@@ -123,6 +123,76 @@ class ExplorationConfig(BaseConfig):
     two_wave_toggle_enable: bool = False   # master gate; False => v2 path byte-identical
     two_wave_toggle_period: int = 2        # strategy runs on 1 of every N prompts; 1 => always (v2)
     two_wave_toggle_phase: int = 1         # which residue is ON; 1 => the first prompt runs the strategy
+    # v3 DROP ANALYSIS. Cheap aggregate drop statistics (mean log-prob of the
+    # dropped token, probability mass removed, forced log-prob penalty) are
+    # always collected by the logits processor and surface as rvrl/lp_* — they
+    # need no flag. These knobs control the EXPENSIVE per-drop record:
+    #   record_details      per-drop rows (position, dropped token id, its
+    #                       log-prob, the surviving runner-up, entropy) carried
+    #                       back on each rollout and aggregated per group.
+    #   record_entropy      full-vocab entropy at each dropped position.
+    #   detail_topn         pre-drop top-N candidates kept per drop. vLLM returns
+    #                       log-probs computed from the MASKED logits, so the
+    #                       sampled token's ORIGINAL log-prob is otherwise
+    #                       unrecoverable; this is what makes it recoverable.
+    #   drop_dump_dir       when set, per-drop records are written as JSONL for
+    #                       offline study. Empty => no dump.
+    #   drop_dump_max_rows  cap on rows written per parameter version.
+    # Whether the PROMPT already carries the opening <think> tag (VERL_THINK_PREFILL=1).
+    # MUST be true whenever prefill is on and restrict_to_think_region is also on, or the
+    # logits processor waits for a <think> the model will never emit and exploration is a
+    # permanent no-op. The LP defaults this from the live env var, so leaving it False here
+    # is safe; set it explicitly only to override.
+    think_prefilled: bool = False
+    record_details: bool = False
+    record_entropy: bool = True
+    detail_topn: int = 8
+    detail_max_per_request: int = 512
+    drop_dump_dir: str = ""
+    drop_dump_max_rows: int = 2000
+    # v4 worker-side drop trace. The _DROPPED_DETAILS side-channel cannot
+    # carry this: the logits processor is built inside the vLLM WORKER while
+    # the drain runs in the SERVER, so the module globals never meet.
+    drop_trace_dir: str = ""
+    drop_trace_max_rows: int = 20000
+    # ---- v6 ENTROPY INSTRUMENTATION -------------------------------------
+    # Our selection rule is log-prob based (p_top1 in a band). Entropy is a
+    # property of the whole next-token DISTRIBUTION, so it sees something the
+    # top-1 probability cannot: how the residual mass is shaped. Measured on
+    # 320k v5 drops, corr(p_top1, H) = -0.80 -- strongly related, but 36% of
+    # the entropy variance is invisible to the band. These knobs expose that
+    # 36%. All of them are OBSERVATION ONLY: no gate, no gradient, no change
+    # to which tokens are dropped.
+    #
+    #   measure_entropy       master switch for everything below.
+    #   entropy_measure_stride
+    #                         measure every Nth decode step. 1 = every step
+    #                         (~0.2% rollout overhead: one extra reduction
+    #                         over the B x V logits we already softmax).
+    #   entropy_post_drop_window
+    #                         after each drop, keep measuring entropy for W
+    #                         further tokens of that sequence. Answers whether
+    #                         a perturbation actually opens the trajectory up
+    #                         or the model re-converges immediately. 0 = off.
+    #   entropy_seq_trace_max_rows
+    #                         cap on per-sequence entropy rows written to the
+    #                         trace dir. Separate from drop_trace_max_rows so a
+    #                         capped drop trace cannot starve the entropy rows.
+    measure_entropy: bool = False
+    entropy_measure_stride: int = 1
+    entropy_post_drop_window: int = 16
+    entropy_seq_trace_max_rows: int = 40000
+    # v5 token-class filter. tau alone selects the most PREDICTABLE tokens, which
+    # are structural (whitespace, morpheme fragments, digits). Those carry no
+    # branch, so dropping them mangles words instead of redirecting reasoning.
+    skip_special_tokens: bool = True
+    skip_whitespace_punct: bool = True
+    skip_digit_tokens: bool = True
+    skip_subword_continuation: bool = False
+    # How often (in apply() calls) to snapshot the LP counters into the drop
+    # trace. The rvrl/lp_* metric path is dead, so this is the only health
+    # signal that reaches disk. 0 disables.
+    counter_snapshot_every: int = 2000
 
 
 @dataclass

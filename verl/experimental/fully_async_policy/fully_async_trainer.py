@@ -820,6 +820,10 @@ class FullyAsyncTrainer(SeparateRayPPOTrainer):
                     )
                     self._rvrl_lp_warned = True
             try:
+                self._dump_exploration_drops(batch, self.metrics)
+            except Exception as dd_e:
+                print(f"[FullyAsyncTrainer] exploration drop dump failed (non-fatal): {dd_e}")
+            try:
                 self._collect_rvrl_rollout_metrics(batch, self.metrics, int(exploration_cfg.k_explore))
             except Exception as ro_e:
                 import traceback
@@ -856,10 +860,9 @@ class FullyAsyncTrainer(SeparateRayPPOTrainer):
                         [s.get_exploration_stats.remote() for s in servers],
                         timeout=30.0,
                     )
+                    from verl.workers.rollout.exploration import merge_lp_counters
                     for snap in stats_list:
-                        if isinstance(snap, dict):
-                            for k, v in snap.items():
-                                agg[k] = agg.get(k, 0) + (v or 0)
+                        merge_lp_counters(agg, snap)
                 except Exception as e:
                     print(f"[FullyAsyncTrainer] rvrl lp stats fetch (direct) failed: {e}")
         # Fallback: ask the rollouter to aggregate for us. This path covers
@@ -875,6 +878,15 @@ class FullyAsyncTrainer(SeparateRayPPOTrainer):
                 except Exception as e:
                     print(f"[FullyAsyncTrainer] rvrl lp stats fetch (via rollouter) failed: {e}")
                     agg = {}
+        # Last-resort fallback: read the counter snapshots the logits processor
+        # writes into its trace dir. Both Ray paths above ask a SERVER actor for
+        # counters that live in module globals of the vLLM WORKER process, and
+        # those globals never meet -- which is why every rvrl/lp_* and
+        # rvrl/drop/* key was silently absent from the entire v5 run while the
+        # exploration itself worked fine. The trace file is the one channel out
+        # of the worker that is known to work, so read the counters from there.
+        if not agg:
+            agg = self._rvrl_counters_from_trace()
         if not agg:
             return
         active = max(int(agg.get("active_positions", 0)), 1)
@@ -896,7 +908,335 @@ class FullyAsyncTrainer(SeparateRayPPOTrainer):
             "rvrl/lp_skipped_min_pos": int(agg.get("skipped_min_pos", 0)) / active,
             "rvrl/lp_active_seq_mean": int(agg.get("active_seq_count_sum", 0)) / active_steps,
         }
+
+        # ---- v3 drop statistics -------------------------------------------
+        # Every mean below divides by ``perturbed`` (the number of positions we
+        # actually masked), so they are per-DROP averages, not per-token.
+        if perturbed > 0:
+            _d = float(perturbed)
+            dropped_logp_mean = float(agg.get("dropped_logp_sum", 0.0)) / _d
+            runner_up_logp_mean = float(agg.get("runner_up_logp_sum", 0.0)) / _d
+            rvrl.update({
+                # Mean log-prob the model had assigned to the token we removed.
+                # Near 0 => we are killing near-certain tokens; very negative =>
+                # the trigger is firing on positions the model was unsure about.
+                "rvrl/drop/logp_mean": dropped_logp_mean,
+                "rvrl/drop/prob_mean": float(agg.get("dropped_prob_sum", 0.0)) / _d,
+                # Total probability mass removed per drop (= prob_mean when
+                # drop_top_k=1). How much of the distribution we deleted.
+                "rvrl/drop/mass_mean": float(agg.get("dropped_mass_sum", 0.0)) / _d,
+                # Log-prob of the best SURVIVING token: where the sampler lands.
+                "rvrl/drop/runner_up_logp_mean": runner_up_logp_mean,
+                # THE headline number: mean [log p(dropped) - log p(survivor)].
+                # The log-prob penalty the intervention forces on the policy.
+                # Large => we are pushing the model onto far worse tokens.
+                "rvrl/drop/forced_logp_delta_mean": (
+                    float(agg.get("forced_logp_delta_sum", 0.0)) / _d
+                ),
+            })
+            _ent_n = int(agg.get("dropped_entropy_n", 0))
+            if _ent_n > 0:
+                rvrl["rvrl/drop/entropy_mean"] = (
+                    float(agg.get("dropped_entropy_sum", 0.0)) / _ent_n
+                )
+            # Fraction of drops landing in each decile of top-1 confidence.
+            _hist = agg.get("drop_top1_hist")
+            if isinstance(_hist, list) and sum(_hist) > 0:
+                _tot = float(sum(_hist))
+                for _b, _c in enumerate(_hist):
+                    rvrl[f"rvrl/drop/top1_hist_{_b}"] = _c / _tot
+        if triggered > 0:
+            rvrl["rvrl/drop/trigger_top1_prob_mean"] = (
+                float(agg.get("trigger_top1_prob_sum", 0.0)) / float(triggered)
+            )
+
+        # ---- v6 ENTROPY -----------------------------------------------------
+        # Our trigger is log-prob based. Entropy is a property of the whole
+        # next-token distribution, so it reports something p_top1 structurally
+        # cannot. Measured over 320k v5 drops, corr(p_top1, H) = -0.80: strongly
+        # related, but a third of the entropy variance is invisible to the band.
+        _hn = int(agg.get("drop_H_post_n", 0))
+        if _hn > 0:
+            _hp_mean = float(agg.get("drop_H_post_sum", 0.0)) / _hn
+            _hp_var = max(
+                float(agg.get("drop_H_post_sq_sum", 0.0)) / _hn - _hp_mean ** 2, 0.0
+            )
+            rvrl.update({
+                # Entropy of the distribution the sampler ACTUALLY draws from
+                # after the mask -- how much choice the intervention handed back.
+                "rvrl/entropy/drop_post_mask_mean": _hp_mean,
+                "rvrl/entropy/drop_post_mask_std": _hp_var ** 0.5,
+                # H_post - H_orig. Negative means the mask CLOSED the position:
+                # deleting the top of a two-way split leaves a forced remainder.
+                "rvrl/entropy/drop_delta_mean": (
+                    float(agg.get("drop_dH_sum", 0.0)) / _hn
+                ),
+                # p2/(1-p1). ~1 = clean binary fork, ~0 = diffuse tail.
+                "rvrl/entropy/drop_residual_concentration": (
+                    float(agg.get("drop_resid_conc_sum", 0.0)) / _hn
+                ),
+                # The population split. These two are the actionable pair: a
+                # rising near_forced share means the mechanism is degenerating
+                # into deterministic rank-2 rewriting rather than exploring.
+                "rvrl/entropy/drop_near_forced_frac": (
+                    int(agg.get("drop_H_post_near_forced", 0)) / _hn
+                ),
+                "rvrl/entropy/drop_open_fork_frac": (
+                    int(agg.get("drop_H_post_open", 0)) / _hn
+                ),
+            })
+        # Per-token policy entropy, split by wave. This is the paired
+        # comparison: the same prompts produce both arms in the same batch, so
+        # the difference is not confounded by prompt difficulty.
+        _ne = int(agg.get("ent_tok_n_explore", 0))
+        _na = int(agg.get("ent_tok_n_anchor", 0))
+        if _ne > 0:
+            _me = float(agg.get("ent_tok_sum_explore", 0.0)) / _ne
+            rvrl["rvrl/entropy/seq_explore_mean"] = _me
+            rvrl["rvrl/entropy/seq_explore_std"] = max(
+                float(agg.get("ent_tok_sq_explore", 0.0)) / _ne - _me ** 2, 0.0
+            ) ** 0.5
+        if _na > 0:
+            _ma = float(agg.get("ent_tok_sum_anchor", 0.0)) / _na
+            rvrl["rvrl/entropy/seq_anchor_mean"] = _ma
+            rvrl["rvrl/entropy/seq_anchor_std"] = max(
+                float(agg.get("ent_tok_sq_anchor", 0.0)) / _na - _ma ** 2, 0.0
+            ) ** 0.5
+        if _ne > 0 and _na > 0:
+            # THE headline entropy number: does perturbing a rollout actually
+            # leave it more uncertain than its clean twin, or does the model
+            # re-converge and make the intervention cosmetic?
+            rvrl["rvrl/entropy/seq_explore_minus_anchor"] = (
+                float(agg.get("ent_tok_sum_explore", 0.0)) / _ne
+                - float(agg.get("ent_tok_sum_anchor", 0.0)) / _na
+            )
+        _pn = int(agg.get("post_drop_ent_n", 0))
+        if _pn > 0 and _ne > 0:
+            _pm = float(agg.get("post_drop_ent_sum", 0.0)) / _pn
+            rvrl["rvrl/entropy/post_drop_window_mean"] = _pm
+            # Persistence: entropy in the W tokens after a drop, relative to the
+            # explore wave's own baseline. <= 0 means the perturbation was
+            # absorbed immediately and bought no exploration at all.
+            rvrl["rvrl/entropy/post_drop_lift"] = (
+                _pm - float(agg.get("ent_tok_sum_explore", 0.0)) / _ne
+            )
+        # Entropy histograms. The MEAN hides the thing that matters: reasoning
+        # branches at a high-entropy minority of tokens (Wang et al. 2025), so a
+        # flat mean can still conceal a collapsing right tail.
+        for _tag in ("explore", "anchor"):
+            _h = agg.get(f"ent_hist_{_tag}")
+            if isinstance(_h, list) and sum(_h) > 0:
+                _t = float(sum(_h))
+                for _b, _c in enumerate(_h):
+                    rvrl[f"rvrl/entropy/hist_{_tag}_{_b}"] = _c / _t
+                # Share of tokens above 1 nat (~2.7 effective choices): the
+                # "forking token" population that carries the reasoning branch.
+                _hi = sum(_h[8:])
+                rvrl[f"rvrl/entropy/forking_frac_{_tag}"] = _hi / _t
         metrics.update(rvrl)
+
+    def _dump_exploration_drops(self, batch, metrics: dict) -> None:
+        """Persist per-drop exploration records as JSONL for offline study.
+
+        Requires ``exploration.record_details=true`` (so the logits processor
+        actually fills the side-channel) and a non-empty ``drop_dump_dir``.
+
+        Each row is ONE dropped token and answers the question the aggregate
+        metrics cannot: *what* did we remove, and what did the model say
+        instead. The join is only possible here -- the logits processor knows
+        the pre-drop distribution but not what got sampled, and the response
+        knows what got sampled but not what was removed.
+
+        A note on ``replacement_logp_masked`` vs ``replacement_logp_orig``:
+        vLLM computes returned log-probs from the MASKED logits, so the value
+        the rollout carries is renormalised over the surviving vocabulary and
+        is NOT the original policy's log-prob. ``topn_*`` from the LP is the
+        pre-drop distribution, so when the sampled token is inside the top-N we
+        can recover its true original log-prob. The gap between the two is the
+        size of the off-policy correction this intervention silently introduces.
+        """
+        import json
+        import os
+
+        exp_cfg = getattr(self.config.actor_rollout_ref.rollout, "exploration", None)
+        if exp_cfg is None:
+            return
+        dump_dir = str(getattr(exp_cfg, "drop_dump_dir", "") or "")
+        if not dump_dir:
+            return
+        ntb = getattr(batch, "non_tensor_batch", None) or {}
+        details = ntb.get("exploration_drop_details")
+        if details is None:
+            return
+
+        responses = batch.batch["responses"]
+        resp_len = responses.size(1)
+        max_rows = int(getattr(exp_cfg, "drop_dump_max_rows", 2000))
+
+        def _col(name):
+            v = ntb.get(name)
+            return v if v is not None else [None] * len(details)
+
+        uids = _col("uid")
+        explored = _col("__two_wave_explored__")
+        strat_on = _col("__tw_strategy_on__")
+        rollout_n = _col("__rollout_n__")
+
+        pv = int(getattr(self, "current_param_version", 0))
+        exp_name = str(self.config.trainer.experiment_name)
+        out_dir = os.path.join(dump_dir, exp_name)
+        os.makedirs(out_dir, exist_ok=True)
+        path = os.path.join(out_dir, f"drops_{pv}.jsonl")
+
+        n_rows = 0
+        n_drops_total = 0
+        recovered = 0
+        logp_gap_sum = 0.0
+        with open(path, "w") as fh:
+            for i, det in enumerate(details):
+                if not det or not det.get("pos"):
+                    continue
+                positions = det["pos"]
+                n_drops_total += len(positions)
+                topn_tok = det.get("topn_tok") or []
+                topn_logp = det.get("topn_logp") or []
+                for j, pos in enumerate(positions):
+                    if n_rows >= max_rows:
+                        break
+                    pos = int(pos)
+                    if not (0 <= pos < resp_len):
+                        continue
+                    repl = int(responses[i, pos].item())
+                    dropped_tok = int(det["tok"][j])
+                    # Original log-prob of what was actually sampled, when the
+                    # LP's pre-drop top-N happens to contain it.
+                    repl_logp_orig = None
+                    if j < len(topn_tok):
+                        cand = topn_tok[j]
+                        if repl in cand:
+                            repl_logp_orig = float(topn_logp[j][cand.index(repl)])
+                            recovered += 1
+                            logp_gap_sum += float(det["logp"][j]) - repl_logp_orig
+                    rec = {
+                        "pv": pv,
+                        "rollout_idx": i,
+                        "uid": str(uids[i]) if uids[i] is not None else None,
+                        "rollout_n": rollout_n[i],
+                        "explored": explored[i],
+                        "strategy_on": strat_on[i],
+                        "pos": pos,
+                        "dropped_token_id": dropped_tok,
+                        "dropped_token": self._safe_decode(dropped_tok),
+                        "dropped_logp": float(det["logp"][j]),
+                        "runner_up_logp": float(det["ru_logp"][j]),
+                        "mass_removed": float(det["mass"][j]),
+                        "entropy": float(det["ent"][j]),
+                        "replacement_token_id": repl,
+                        "replacement_token": self._safe_decode(repl),
+                        "replacement_logp_orig": repl_logp_orig,
+                    }
+                    fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                    n_rows += 1
+                if n_rows >= max_rows:
+                    break
+
+        # Surface the coverage of this dump so a truncated file is never read as
+        # a complete one.
+        metrics["rvrl/drop/dump_rows"] = n_rows
+        metrics["rvrl/drop/dump_truncated"] = float(n_rows >= max_rows)
+        if n_drops_total > 0:
+            metrics["rvrl/drop/dump_coverage"] = n_rows / float(n_drops_total)
+        if recovered > 0:
+            # Mean [log p_orig(dropped) - log p_orig(sampled)]: the true
+            # log-prob cost of the substitution, measured on the ORIGINAL policy
+            # rather than the renormalised one.
+            metrics["rvrl/drop/substitution_logp_cost_mean"] = logp_gap_sum / recovered
+            metrics["rvrl/drop/replacement_in_topn_frac"] = recovered / float(max(n_rows, 1))
+
+    def _rvrl_counters_from_trace(self) -> dict:
+        """Recover LP counters from the worker-written trace files.
+
+        The logits processor periodically appends a ``kind="counters"`` snapshot
+        to ``drop_trace_dir``, exempt from the drop-row cap precisely so a capped
+        trace cannot also blind the counters. Those snapshots are CUMULATIVE per
+        worker process, so the per-interval value is a diff against the previous
+        read; the first call therefore contributes nothing and returns ``{}``
+        rather than reporting a whole run's totals as one step.
+
+        Only the tail of each file is read -- these files reach hundreds of MB
+        and are appended to by a live writer.
+        """
+        import glob as _glob
+        import json as _json
+
+        try:
+            exp_cfg = self.config.actor_rollout_ref.rollout.exploration
+        except Exception:
+            return {}
+        trace_dir = str(getattr(exp_cfg, "drop_trace_dir", "") or "")
+        if not trace_dir or not os.path.isdir(trace_dir):
+            return {}
+
+        from verl.workers.rollout.exploration import merge_lp_counters
+
+        cur: dict = {}
+        for path in sorted(_glob.glob(os.path.join(trace_dir, "drops_pid*.jsonl"))):
+            try:
+                with open(path, "rb") as fh:
+                    fh.seek(0, os.SEEK_END)
+                    size = fh.tell()
+                    fh.seek(max(0, size - 512 * 1024))
+                    tail = fh.read().decode("utf-8", "replace")
+                snap = None
+                for line in reversed(tail.splitlines()):
+                    if '"kind": "counters"' not in line and '"kind":"counters"' not in line:
+                        continue
+                    try:
+                        cand = _json.loads(line)
+                    except Exception:
+                        continue        # a torn last line while the writer is mid-append
+                    snap = cand
+                    break
+                if snap:
+                    snap.pop("kind", None)
+                    snap.pop("pid", None)
+                    snap.pop("apply_n", None)
+                    merge_lp_counters(cur, snap)
+            except Exception:
+                continue
+        if not cur:
+            return {}
+
+        prev = getattr(self, "_rvrl_prev_counters", None)
+        self._rvrl_prev_counters = {
+            k: (list(v) if isinstance(v, list) else v) for k, v in cur.items()
+        }
+        if prev is None:
+            return {}
+
+        delta: dict = {}
+        for k, v in cur.items():
+            p = prev.get(k)
+            if isinstance(v, list):
+                p = p if isinstance(p, list) else []
+                delta[k] = [
+                    v[i] - (p[i] if i < len(p) else 0) for i in range(len(v))
+                ]
+            else:
+                try:
+                    d = v - (p or 0)
+                except TypeError:
+                    continue
+                # A worker restart resets its counters, which would make the
+                # diff negative; report the raw value instead of a negative one.
+                delta[k] = d if d >= 0 else v
+        return delta
+
+    def _safe_decode(self, token_id: int) -> str:
+        try:
+            return self.tokenizer.decode([int(token_id)])
+        except Exception:
+            return ""
 
     def _collect_rvrl_rollout_metrics(self, batch, metrics: dict, k_explore: int) -> None:
         """Slice scores/lengths by explore vs anchor rollout buckets."""

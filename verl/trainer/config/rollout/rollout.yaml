@@ -287,6 +287,85 @@ exploration:
   # prompt of a run (ordinal 1) runs the strategy.
   two_wave_toggle_phase: 1
 
+  # ---- v3 drop analysis -------------------------------------------------
+  # The cheap aggregate drop statistics (rvrl/drop/logp_mean,
+  # forced_logp_delta_mean, mass_mean, ...) are collected unconditionally and
+  # need no flag. These keys control the expensive PER-DROP record.
+  #
+  # Record each drop: position, dropped token id, its log-prob, the surviving
+  # runner-up, entropy. Costs one host sync per apply() over the perturbed rows.
+  # True when the prompt is prefilled with <think> (VERL_THINK_PREFILL=1). With prefill on
+  # AND restrict_to_think_region on, leaving this false makes exploration a permanent no-op:
+  # the LP waits for an opening tag the model never emits. The LP defaults it from the env
+  # var, so false here still behaves correctly; set it only to force a value.
+  think_prefilled: false
+  record_details: false
+  # Full-vocab entropy at each dropped position. Only read when record_details.
+  record_entropy: true
+  # Pre-drop top-N candidates kept per drop. vLLM returns log-probs computed
+  # from the MASKED logits, so the sampled token's ORIGINAL log-prob cannot be
+  # recovered without this. 0 disables. Only read when record_details.
+  detail_topn: 8
+  # Per-request cap on recorded drops, so one pathological rollout cannot
+  # dominate a dump.
+  detail_max_per_request: 512
+  # Directory for the per-drop JSONL dump, written by the trainer once per
+  # param version to <dir>/<experiment_name>/drops_<pv>.jsonl. Empty => no dump.
+  drop_dump_dir: ""
+  # Cap on rows written per param version. Coverage is reported as
+  # rvrl/drop/dump_coverage so a truncated dump is never mistaken for complete.
+  drop_dump_max_rows: 2000
+
+  # v4: per-worker drop trace -- the dropped token AND the token the sampler
+  # chose in its place. Written DIRECTLY by the vLLM worker process, because
+  # the _DROPPED_DETAILS side-channel cannot cross the worker/server process
+  # boundary. "" disables.
+  drop_trace_dir: ""
+
+  # Per-worker row cap. The trace stops there; rvrl/* counts are unaffected.
+  drop_trace_max_rows: 20000
+
+  # v6 ENTROPY INSTRUMENTATION. Observation only: no gate, no gradient, no
+  # change to which tokens are dropped. The trigger is log-prob based
+  # (p_top1 in a band); entropy is a property of the whole distribution and so
+  # reports what the trigger cannot see. Over 320k v5 drops corr(p_top1, H) was
+  # -0.80 -- strongly related, but a third of the entropy variance is invisible
+  # to the band, and that third is where a fifth of all "drops" turn out to be
+  # forced rank-2 rewrites with no branch left. See docs/entropy_instrumentation.md.
+  #
+  # Cost at stride 1 is one logsumexp plus one multiply-reduce over the B x V
+  # logits, on top of a softmax the processor already computes: ~0.2% of a
+  # decode step. false => byte-identical to v5.
+  measure_entropy: false
+
+  # Measure every Nth decode step. 1 = every step.
+  entropy_measure_stride: 1
+
+  # After each drop, keep measuring entropy for this many further tokens of the
+  # sequence. Tests whether a perturbation persists or the model re-converges
+  # within a token or two. 0 disables.
+  entropy_post_drop_window: 16
+
+  # Cap on per-rollout entropy rows written to drop_trace_dir. Held separate
+  # from drop_trace_max_rows so a saturated drop trace cannot starve them.
+  entropy_seq_trace_max_rows: 40000
+
+  # v5 token-class filter: restrict drops to tokens that have a real
+  # alternative. Excludes whitespace-only, punctuation-only, bare-digit and
+  # special/control tokens, which tau selects preferentially because they are
+  # the most predictable tokens in any sequence.
+  skip_special_tokens: true
+  skip_whitespace_punct: true
+  skip_digit_tokens: true
+  # Stricter: require the dropped token to START a word. Prevents mid-word
+  # breakage but removes many candidates. Enable deliberately.
+  skip_subword_continuation: false
+
+  # Snapshot LP counters into the drop trace every N apply() calls. The
+  # rvrl/lp_* metric path is dead in the fully-async pipeline, so this is the
+  # only health signal that reaches disk. 0 disables.
+  counter_snapshot_every: 2000
+
 # Multi-turn tool config.
 multi_turn:
 

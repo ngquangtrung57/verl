@@ -244,6 +244,23 @@ class vLLMHttpServer:
                 "deterministic": getattr(exploration_cfg, "deterministic", False),
                 "mask_from_loss": getattr(exploration_cfg, "mask_from_loss", False),
                 "prompt_exploration_prob": getattr(exploration_cfg, "prompt_exploration_prob", 1.0),
+                # v3 drop-analysis knobs — same env-var threading requirement as
+                # the v2 knobs above, or the spawned worker loses them.
+                "think_prefilled": bool(
+                    getattr(exploration_cfg, "think_prefilled", False)
+                    or os.environ.get("VERL_THINK_PREFILL", "0") == "1"
+                ),
+                "record_details": getattr(exploration_cfg, "record_details", False),
+                "drop_trace_dir": str(getattr(exploration_cfg, "drop_trace_dir", "") or ""),
+                "drop_trace_max_rows": int(getattr(exploration_cfg, "drop_trace_max_rows", 20000)),
+                "skip_special_tokens": bool(getattr(exploration_cfg, "skip_special_tokens", True)),
+                "skip_whitespace_punct": bool(getattr(exploration_cfg, "skip_whitespace_punct", True)),
+                "skip_digit_tokens": bool(getattr(exploration_cfg, "skip_digit_tokens", True)),
+                "skip_subword_continuation": bool(getattr(exploration_cfg, "skip_subword_continuation", False)),
+                "counter_snapshot_every": int(getattr(exploration_cfg, "counter_snapshot_every", 2000)),
+                "record_entropy": getattr(exploration_cfg, "record_entropy", True),
+                "detail_topn": getattr(exploration_cfg, "detail_topn", 8),
+                "detail_max_per_request": getattr(exploration_cfg, "detail_max_per_request", 512),
             }
             _edlp.set_exploration_config(_exp_cfg_dict)
             # vLLM forces spawn for worker subprocesses inside Ray actors,
@@ -652,6 +669,16 @@ class vLLMHttpServer:
             if req_uuid:
                 from verl.workers.rollout.exploration import consume_dropped_positions
                 extra_fields["exploration_drop_positions"] = consume_dropped_positions(str(req_uuid))
+                # v3: drain the parallel analysis record. Separate table, popped
+                # separately, so a failure here cannot disturb the loss-mask
+                # contract above. Absent/empty when record_details is off.
+                try:
+                    from verl.workers.rollout.exploration import consume_dropped_details
+                    _det = consume_dropped_details(str(req_uuid))
+                    if _det:
+                        extra_fields["exploration_drop_details"] = _det
+                except Exception:
+                    pass
 
         return TokenOutput(
             token_ids=token_ids,
@@ -740,14 +767,10 @@ class vLLMHttpServer:
             results = await self.engine.collective_rpc(
                 "collect_exploration_stats"
             )
+            from verl.workers.rollout.exploration import merge_lp_counters
             agg: dict = {}
             for snap in results or []:
-                if not isinstance(snap, dict):
-                    continue
-                for k, v in snap.items():
-                    if v is None:
-                        continue
-                    agg[k] = agg.get(k, 0) + v
+                merge_lp_counters(agg, snap)
             return agg
         except Exception as e:
             logger.warning(f"get_exploration_stats failed: {e}", exc_info=True)

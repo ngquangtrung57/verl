@@ -48,10 +48,33 @@ _EXPLORATION_CFG: dict = {
     "think_open_token_id": 151667,
     "think_close_token_id": 151668,
     "seed": None,
+    # v4 drop TRACE. Written DIRECTLY BY THE WORKER PROCESS. The
+    # _DROPPED_DETAILS side-channel cannot be used for this: vLLM builds the
+    # logits processor from a string path inside the WORKER, while the drain
+    # (consume_dropped_details) runs in the SERVER process, so the module
+    # globals never meet and the drain always returns {}.
+    "drop_trace_dir": "",          # "" disables. One file per worker pid.
+    "drop_trace_max_rows": 20000,  # per worker, then it stops recording
+
     # v2 knobs (per-prompt deterministic + loss-mask). Defaults preserve v1.
     "deterministic": False,
     "mask_from_loss": False,
     "prompt_exploration_prob": 1.0,
+    # v3 analysis knobs. Cheap scalar drop statistics (log-prob of the dropped
+    # token, probability mass removed, forced log-prob penalty) are ALWAYS
+    # accumulated -- they are a handful of reductions over the perturbed rows
+    # and change no behaviour. The expensive extras are opt-in:
+    #   record_details -> per-drop rows (position, token id, log-probs, entropy)
+    #                     kept in _DROPPED_DETAILS for the trainer to join
+    #                     against the response and persist for offline study.
+    #   record_entropy -> full-vocab entropy at each dropped position.
+    #   detail_topn    -> how many pre-drop candidates to keep per drop, so the
+    #                     ORIGINAL probability of whatever the sampler picked
+    #                     instead can be recovered offline. 0 disables.
+    "record_details": False,
+    "record_entropy": True,      # only consulted when record_details is True
+    "detail_topn": 8,            # only consulted when record_details is True
+    "detail_max_per_request": 512,
 }
 
 
@@ -60,8 +83,156 @@ _EXPLORATION_CFG: dict = {
 # request hits a trigger; consumed once by vllm_async_server at request
 # completion via :func:`consume_dropped_positions`. Lives at module scope so
 # it survives across BatchUpdate moves and is process-wide accessible.
+import os as _os_mod
+_PID = _os_mod.getpid()
 _DROPPED_POSITIONS_LOCK = threading.Lock()
 _DROPPED_POSITIONS: dict[str, list[int]] = {}
+
+
+# ---------------------------------------------------------------------------
+# v5: CROSS-PROCESS transport for the loss mask.
+#
+# vLLM registers this LP BY STRING PATH, so vLLM constructs it inside the
+# spawned worker subprocess while ``consume_dropped_positions`` is called from
+# the server process (vllm_async_server.py). Module globals are per-process, so
+# the in-memory table above is ALWAYS EMPTY on the server side. That made
+# ``exploration_drop_mask`` never exist and the forced tokens were trained on at
+# full policy-gradient weight -- the exact opposite of the documented intent at
+# losses.py:105. See docs/agents/lessons.md, 2026-08-26.
+#
+# Transport: the worker buffers positions in-process (cheap, per token) and
+# flushes ONE small file per request when the request leaves the batch. The
+# server reads and unlinks it. Same node always -- the worker is a subprocess of
+# the engine inside the same Ray actor.
+#
+# NOT /dev/shm by default: systemd RemoveIPC deletes a user's /dev/shm content
+# on last logout, and a monitoring ssh has silently killed running jobs on this
+# cluster before. A plain node-local dir has no such trapdoor.
+_IPC_DIR_DEFAULT = "/tmp/rvrl_drop_pos"
+
+
+def _ipc_dir() -> str:
+    return _os_mod.environ.get("VERL_EXPLORATION_IPC_DIR", _IPC_DIR_DEFAULT)
+
+
+def _ipc_path(req_uuid: str) -> str:
+    safe = "".join(c for c in str(req_uuid) if c.isalnum() or c in "-_")
+    return _os_mod.path.join(_ipc_dir(), safe)
+
+
+def _ipc_publish(req_uuid: str, positions: list) -> bool:
+    """Worker side. Write this request's drop positions where the server can
+    read them. Atomic via write-then-rename so a partial file is never read."""
+    if not req_uuid or not positions:
+        return False
+    try:
+        d = _ipc_dir()
+        _os_mod.makedirs(d, exist_ok=True)
+        final = _ipc_path(req_uuid)
+        tmp = final + f".{_PID}.tmp"
+        with open(tmp, "w") as fh:
+            fh.write(",".join(str(int(x)) for x in positions))
+        _os_mod.replace(tmp, final)
+        with _LP_COUNTERS_LOCK:
+            _LP_COUNTERS["mask_ipc_published"] += 1
+            _LP_COUNTERS["mask_ipc_positions"] += len(positions)
+        return True
+    except Exception:
+        try:
+            with _LP_COUNTERS_LOCK:
+                _LP_COUNTERS["mask_ipc_publish_failed"] += 1
+        except Exception:
+            pass
+        return False
+
+
+def _ipc_consume(req_uuid: str) -> list:
+    """Server side. Read and remove one request's positions. ``[]`` when absent."""
+    if not req_uuid:
+        return []
+    path = _ipc_path(req_uuid)
+    try:
+        with open(path) as fh:
+            raw = fh.read().strip()
+    except FileNotFoundError:
+        return []
+    except Exception:
+        return []
+    finally:
+        try:
+            _os_mod.unlink(path)
+        except Exception:
+            pass
+    if not raw:
+        return []
+    out = []
+    for part in raw.split(","):
+        try:
+            out.append(int(part))
+        except Exception:
+            continue
+    return out
+
+
+def ipc_sweep(max_age_s: float = 1800.0) -> int:
+    """Remove orphaned position files. Every parameter sync calls
+    ``abort_replicas()``, which kills in-flight requests whose files the server
+    then never consumes; without a sweep those leak for the whole run."""
+    import time as _time
+    d = _ipc_dir()
+    now = _time.time()
+    n = 0
+    try:
+        for name in _os_mod.listdir(d):
+            fp = _os_mod.path.join(d, name)
+            try:
+                if now - _os_mod.path.getmtime(fp) > max_age_s:
+                    _os_mod.unlink(fp)
+                    n += 1
+            except Exception:
+                continue
+    except Exception:
+        return 0
+    return n
+
+
+_DROPPED_DETAILS_LOCK = threading.Lock()
+_DROPPED_DETAILS: dict[str, dict[str, list]] = {}
+# Hard bound on orphaned detail records (see the eviction note in ``apply``).
+_DETAILS_TABLE_MAX = 8192
+
+
+def consume_dropped_details(req_uuid: str) -> dict[str, list]:
+    """Pop and return the per-drop analysis record for ``req_uuid``.
+
+    Deliberately a SEPARATE table from :data:`_DROPPED_POSITIONS`. That table
+    feeds the loss-mask path and its contract (a flat ``list[int]`` of response
+    positions) must not change; anything added here is analysis-only and can be
+    dropped without affecting training.
+
+    Returns ``{}`` when detail recording is off or nothing was recorded. The
+    returned dict holds equal-length parallel lists:
+
+    ``pos``       response position of the drop (0-indexed, matches
+                  ``_DROPPED_POSITIONS``)
+    ``tok``       token id that was dropped (the pre-drop argmax)
+    ``logp``      log-probability the model assigned to that dropped token
+    ``ru_logp``   log-probability of the best SURVIVING token, i.e. what the
+                  sampler is pushed onto
+    ``mass``      total probability mass removed (sum over the k dropped)
+    ``ent``       full-vocab entropy at that position (``record_entropy``)
+    ``topn_tok`` / ``topn_logp``
+                  pre-drop top-N candidates, so the ORIGINAL log-probability of
+                  whatever was actually sampled can be recovered offline. The
+                  log-probs vLLM returns for an exploration rollout are computed
+                  from the MASKED logits and are therefore renormalised, so they
+                  are NOT the original policy's log-probs. This is the only way
+                  to measure that gap.
+    """
+    if not req_uuid:
+        return {}
+    with _DROPPED_DETAILS_LOCK:
+        return _DROPPED_DETAILS.pop(req_uuid, {})
 
 
 def consume_dropped_positions(req_uuid: str) -> list[int]:
@@ -74,8 +245,23 @@ def consume_dropped_positions(req_uuid: str) -> list[int]:
     """
     if not req_uuid:
         return []
+    # In-process table first: covers the case where the LP happens to run in
+    # THIS process (unit tests, and any vLLM mode that does not spawn workers).
     with _DROPPED_POSITIONS_LOCK:
-        return _DROPPED_POSITIONS.pop(req_uuid, [])
+        local = _DROPPED_POSITIONS.pop(req_uuid, [])
+    if local:
+        return local
+    # Cross-process path: the normal production case. The worker flushes the
+    # file when the request leaves the batch, which happens in the same engine
+    # step that produces the final output, so it is normally already there. Retry
+    # briefly rather than silently returning an empty mask if we get in first.
+    import time as _time
+    for _attempt in range(5):
+        got = _ipc_consume(req_uuid)
+        if got:
+            return got
+        _time.sleep(0.004)
+    return []
 
 
 # One-shot debug-print flags. Print key state once per worker process so we
@@ -84,6 +270,17 @@ _RVRL_DEBUG_INIT_PRINTED = False
 _RVRL_DEBUG_FIRST_UPDATE_PRINTED = False
 _RVRL_DEBUG_FIRST_ACTIVE_PRINTED = False
 _RVRL_DEBUG_FIRST_PERTURB_PRINTED = False
+
+
+# v6: per-token entropy histogram edges, in nats. Deliberately dense below
+# 1.0 -- that is where this policy lives (measured drop-site mean 0.48 nats)
+# and a linear grid over [0, 12] would put the entire run in bucket 0. The
+# last bucket is the open right tail.
+_ENT_HIST_EDGES = (
+    0.02, 0.05, 0.10, 0.20, 0.35, 0.50, 0.75, 1.00,
+    1.50, 2.00, 3.00, 4.00, 6.00, 8.00, 12.0,
+)
+_ENT_HIST_NBIN = len(_ENT_HIST_EDGES) + 1
 
 
 # Module-level counters aggregated across all LP instances in this process.
@@ -102,6 +299,17 @@ _LP_COUNTERS: dict = {
     "perturbed": 0,
     # finished sequences observed (via removed/added events)
     "finished_seqs": 0,
+    # v5 loss-mask transport health. A run where "perturbed" is large while
+    # "mask_ipc_published" is 0 is a run where the drop mask is DEAD and the
+    # forced tokens are being trained on. That combination was the silent
+    # failure mode for every exploration run before 2026-08-26.
+    "mask_ipc_published": 0,
+    "mask_ipc_positions": 0,
+    "mask_ipc_publish_failed": 0,
+    # v5 token-class filter: positions that triggered on confidence but were
+    # rejected because the top-1 token carries no branch (whitespace, pure
+    # punctuation, bare digits, special tokens, mid-word subwords).
+    "skipped_undroppable_token": 0,
     # sequences that hit the per-seq perturbation cap before finishing
     "cap_hit_seqs": 0,
     # sum of perturbation counts at finish-time across finished seqs
@@ -109,6 +317,74 @@ _LP_COUNTERS: dict = {
     # rolling sample of "active explore seqs" count per apply() invocation
     "active_seq_count_sum": 0,
     "active_seq_count_steps": 0,
+    # ---- v3 drop statistics. Sums over PERTURBED positions only, so every
+    # mean below divides by "perturbed". Always accumulated; cost is a few
+    # reductions over the perturbed rows.
+    # sum of log p(dropped top-1) -- mean is the average log-prob we destroyed
+    "dropped_logp_sum": 0.0,
+    # sum of p(dropped top-1), for a mean in probability space
+    "dropped_prob_sum": 0.0,
+    # sum of total probability mass removed (all drop_top_k tokens)
+    "dropped_mass_sum": 0.0,
+    # sum of log p(best surviving token) -- where the sampler is pushed
+    "runner_up_logp_sum": 0.0,
+    # sum of [log p(dropped top-1) - log p(best survivor)]: the forced log-prob
+    # penalty. This is the single cleanest "how much log-prob did we drop".
+    "forced_logp_delta_sum": 0.0,
+    # sum of full-vocab entropy at dropped positions (record_entropy only)
+    "dropped_entropy_sum": 0.0,
+    "dropped_entropy_n": 0,
+    # sum of top-1 prob over TRIGGERED positions -- characterises which part of
+    # the confidence band the trigger is actually catching
+    "trigger_top1_prob_sum": 0.0,
+    # 10-bucket histogram of top-1 prob at DROP time, bucket i = [i/10,(i+1)/10)
+    "drop_top1_hist": [0] * 10,
+    # ---- v6 ENTROPY INSTRUMENTATION -------------------------------------
+    # Everything below is observation only. It never gates a drop and never
+    # touches a gradient. Split by WAVE so the central comparison the design
+    # asks for -- entropy of perturbed rollouts vs clean rollouts on the same
+    # prompts -- is a subtraction of two counters rather than a join.
+    #
+    # "explore" = wave-2 rows carrying rvrl_exploration (the ones we perturb).
+    # "anchor"  = wave-1 rows carrying rvrl_measure (clean controls).
+    "ent_tok_sum_explore": 0.0,
+    "ent_tok_sq_explore": 0.0,
+    "ent_tok_n_explore": 0,
+    "ent_tok_sum_anchor": 0.0,
+    "ent_tok_sq_anchor": 0.0,
+    "ent_tok_n_anchor": 0,
+    # Per-token entropy histogram over _ENT_HIST_EDGES. The MEAN entropy hides
+    # the thing that matters: Wang et al. 2025 show reasoning branches at a
+    # high-entropy minority of tokens while the bulk sits near zero, so a mean
+    # that is flat can still hide a collapsing right tail.
+    "ent_hist_explore": [0] * _ENT_HIST_NBIN,
+    "ent_hist_anchor": [0] * _ENT_HIST_NBIN,
+    # ---- at DROP sites ---------------------------------------------------
+    # H_post is the entropy of the renormalised distribution the sampler
+    # ACTUALLY draws from once our mask is applied -- i.e. how much choice the
+    # intervention really handed back. With drop_top_k=1 it is exact in closed
+    # form from H_orig and p_top1, so it costs no extra GPU work:
+    #     H_post = (H_orig + p1*ln p1) / (1 - p1) + ln(1 - p1)
+    "drop_H_post_sum": 0.0,
+    "drop_H_post_sq_sum": 0.0,
+    "drop_H_post_n": 0,
+    # H_post - H_orig. Positive => the mask opened the position up. NEGATIVE is
+    # the interesting case: deleting the top token of a two-way split leaves an
+    # almost deterministic remainder, so we "explored" into a forced token.
+    "drop_dH_sum": 0.0,
+    # p2/(1-p1): the runner-up's share of all non-top-1 mass. ~1 means a clean
+    # binary fork, ~0 means a diffuse tail. This is the axis p_top1 cannot see.
+    "drop_resid_conc_sum": 0.0,
+    # Population split of the above, because the mean of a bimodal quantity is
+    # a value it rarely takes.
+    "drop_H_post_near_forced": 0,   # H_post < 0.35 nats (< ~1.4 real choices)
+    "drop_H_post_open": 0,          # H_post > 1.00 nats (> ~2.7 real choices)
+    # ---- post-drop recovery ----------------------------------------------
+    # Entropy over the W tokens FOLLOWING a drop, against the same run's
+    # overall explore-wave mean. Tests persistence: an intervention the model
+    # absorbs in one token is a rewrite, not an exploration.
+    "post_drop_ent_sum": 0.0,
+    "post_drop_ent_n": 0,
 }
 
 
@@ -122,6 +398,38 @@ def set_exploration_config(cfg: dict) -> None:
     _EXPLORATION_CFG.update(cfg)
 
 
+def merge_lp_counters(agg: dict, snap: dict) -> dict:
+    """Element-wise sum ``snap`` into ``agg``, in place, returning ``agg``.
+
+    Counter snapshots are summed at three places (vLLM worker -> server actor,
+    server -> rollouter, rollouter/servers -> trainer). All three used to do
+    ``agg[k] = agg.get(k, 0) + (v or 0)``, which raises ``TypeError`` the moment
+    a counter is a list -- and every one of those sites swallows exceptions, so
+    the failure mode is *all* rvrl/lp_* metrics silently vanishing rather than a
+    traceback. Route every site through here instead.
+    """
+    if not isinstance(snap, dict):
+        return agg
+    for k, v in snap.items():
+        if v is None:
+            continue
+        if isinstance(v, list):
+            cur = agg.get(k)
+            if not isinstance(cur, list):
+                agg[k] = list(v)
+            else:
+                if len(cur) < len(v):
+                    cur.extend([0] * (len(v) - len(cur)))
+                for i, x in enumerate(v):
+                    cur[i] += x
+        else:
+            cur = agg.get(k, 0)
+            if isinstance(cur, list):
+                continue  # type flip between snapshots; keep the list
+            agg[k] = cur + v
+    return agg
+
+
 def flush_lp_counters() -> dict:
     """Atomically snapshot counters and reset to zero.
 
@@ -130,9 +438,16 @@ def flush_lp_counters() -> dict:
     a dict of zero counters.
     """
     with _LP_COUNTERS_LOCK:
-        snap = dict(_LP_COUNTERS)
-        for k in _LP_COUNTERS:
-            _LP_COUNTERS[k] = 0
+        snap = {k: (list(v) if isinstance(v, list) else v) for k, v in _LP_COUNTERS.items()}
+        for k, v in _LP_COUNTERS.items():
+            # Type-preserving reset. A blanket ``= 0`` would turn the histogram
+            # list into an int and every later ``hist[b] += 1`` would raise.
+            if isinstance(v, list):
+                _LP_COUNTERS[k] = [0] * len(v)
+            elif isinstance(v, float):
+                _LP_COUNTERS[k] = 0.0
+            else:
+                _LP_COUNTERS[k] = 0
     return snap
 
 
@@ -175,6 +490,10 @@ class EntropyDropoutLP(LogitsProcessor):
                 f"drop_top_k={cfg['drop_top_k']} min_pos={cfg['min_position']} "
                 f"cap={cfg['max_perturbations_per_seq']} "
                 f"restrict_think={cfg['restrict_to_think_region']} "
+                f"think_prefilled={cfg.get('think_prefilled', _os.environ.get('VERL_THINK_PREFILL', '0') == '1')} "
+                f"record_details={cfg.get('record_details', False)} "
+                f"record_entropy={cfg.get('record_entropy', True)} "
+                f"detail_topn={cfg.get('detail_topn', 8)} "
                 f"env_cfg_present={_env_cfg is not None} "
                 f"max_reqs={int(vllm_config.scheduler_config.max_num_seqs)}",
                 flush=True,
@@ -194,6 +513,45 @@ class EntropyDropoutLP(LogitsProcessor):
         self.think_close: int = int(cfg["think_close_token_id"])
         # v2: deterministic drop (skip the per-token Bernoulli gate when True).
         self.deterministic: bool = bool(cfg.get("deterministic", False))
+        # v3 analysis knobs
+        # Whether the PROMPT already carries the opening <think> tag. Defaults to
+        # the live VERL_THINK_PREFILL rather than to False, so the two can never
+        # disagree: any run with prefill on gets the correct region behaviour even
+        # if the recipe forgets to pass the config key.
+        self.think_prefilled: bool = bool(
+            cfg.get("think_prefilled", _os.environ.get("VERL_THINK_PREFILL", "0") == "1")
+        )
+        # v5 token-class filter. `trigger_mode=high` at a high tau selects the
+        # most PREDICTABLE tokens in the sequence, and the most predictable
+        # tokens are structural: whitespace, morpheme fragments, digits inside
+        # numbers. Dropping those mangles words ("beforethe", "gy mscene")
+        # instead of redirecting reasoning -- a space carries no branch, so the
+        # model just spends the next tokens recovering the same content. These
+        # flags restrict drops to tokens that actually have an alternative.
+        self.skip_special_tokens: bool = bool(cfg.get("skip_special_tokens", True))
+        self.skip_whitespace_punct: bool = bool(cfg.get("skip_whitespace_punct", True))
+        self.skip_digit_tokens: bool = bool(cfg.get("skip_digit_tokens", True))
+        # Off by default: stricter, requires the dropped token to START a word.
+        # Prevents mid-word breakage ("Ent renad or") but also removes a large
+        # share of candidates, so enable it deliberately.
+        self.skip_subword_continuation: bool = bool(
+            cfg.get("skip_subword_continuation", False)
+        )
+        self._filter_on: bool = (
+            self.skip_special_tokens
+            or self.skip_whitespace_punct
+            or self.skip_digit_tokens
+            or self.skip_subword_continuation
+        )
+        # Built lazily on the first apply(), when the true vocab width is known
+        # from the logits themselves rather than guessed from config.
+        self._droppable = None
+        self._droppable_failed: bool = False
+        self._vllm_config = vllm_config
+        self.record_details: bool = bool(cfg.get("record_details", False))
+        self.record_entropy: bool = bool(cfg.get("record_entropy", True))
+        self.detail_topn: int = int(cfg.get("detail_topn", 8))
+        self.detail_cap: int = int(cfg.get("detail_max_per_request", 512))
         seed = cfg.get("seed")
 
         self.device = device
@@ -204,11 +562,58 @@ class EntropyDropoutLP(LogitsProcessor):
         self.perturb_count = torch.zeros(self.max_reqs, dtype=torch.int32, device=device)
         self.pos_count = torch.zeros(self.max_reqs, dtype=torch.int32, device=device)
 
+        # ---- v6 entropy instrumentation state ---------------------------
+        # `measure` is a SUPERSET of `active`: wave-1 anchors are measured but
+        # never perturbed. Keeping them separate is what makes the wave-1 vs
+        # wave-2 entropy comparison possible at all -- `active` alone would
+        # measure the treatment arm with no control.
+        self.measure_entropy: bool = bool(cfg.get("measure_entropy", False))
+        self._ent_stride: int = max(1, int(cfg.get("entropy_measure_stride", 1)))
+        self._post_win: int = max(0, int(cfg.get("entropy_post_drop_window", 16)))
+        self._seq_trace_max: int = int(cfg.get("entropy_seq_trace_max_rows", 40000))
+        self._seq_rows: int = 0
+        self._meas_n: int = 0
+        self.measure = torch.zeros(self.max_reqs, dtype=torch.bool, device=device)
+        # Per-sequence running entropy, folded into the wave counters on removal.
+        self.ent_sum = torch.zeros(self.max_reqs, dtype=torch.float32, device=device)
+        self.ent_sq = torch.zeros(self.max_reqs, dtype=torch.float32, device=device)
+        self.ent_n = torch.zeros(self.max_reqs, dtype=torch.int32, device=device)
+        # Countdown of tokens still inside a post-drop observation window.
+        self.post_left = torch.zeros(self.max_reqs, dtype=torch.int32, device=device)
+        self._ent_edges = torch.tensor(
+            _ENT_HIST_EDGES, dtype=torch.float32, device=device
+        )
+
         self.output_tok_refs: dict[int, list[int]] = {}
         # v2: slot -> per-request UUID (stamped by agent_loop via extra_args).
         # Lets ``apply`` record dropped positions to the module-level table
         # under the stable per-request key rather than the volatile slot idx.
         self.idx_to_req: dict[int, str] = {}
+        # v4: slot -> the drop we just made, awaiting its replacement.
+        # The replacement is not knowable now -- the sampler runs AFTER this
+        # processor returns. But output_tok_refs[idx] is the LIVE list vLLM
+        # appends to, so on the next apply() the token at the recorded index
+        # IS what the sampler chose in place of what we deleted.
+        self._pending: dict[int, dict] = {}
+        # v6: slot -> uuid for ENTROPY MEASUREMENT only. Held apart from
+        # idx_to_req on purpose -- that map feeds the drop-mask IPC, which
+        # decides which tokens are excluded from the loss, and wave-1 anchor
+        # uuids must never reach it.
+        self.idx_to_meas_req: dict[int, str] = {}
+        self._trace_dir: str = str(cfg.get("drop_trace_dir", "") or "")
+        self._trace_max: int = int(cfg.get("drop_trace_max_rows", 20000))
+        self._trace_rows: int = 0
+        # v5: counters are otherwise INVISIBLE. `if not agg: return` at
+        # fully_async_trainer.py:882 kills every rvrl/lp_* and rvrl/drop/*
+        # metric silently, so the trace file is the only channel out of the
+        # worker that is known to work. Snapshot the counters into it
+        # periodically -- this is what tells us whether an arm is actually
+        # firing, without waiting for a metric path that does not exist.
+        self._apply_n: int = 0
+        self._counter_every: int = int(cfg.get("counter_snapshot_every", 2000))
+        self._trace_buf: list = []
+        self._trace_fh = None
+        self._trace_warned: bool = False
 
         self.gen = torch.Generator(device=device)
         if seed is not None:
@@ -216,6 +621,191 @@ class EntropyDropoutLP(LogitsProcessor):
 
     def is_argmax_invariant(self) -> bool:
         return False
+
+    # ---- v4 drop trace -----------------------------------------------
+    def _build_droppable(self, vocab_size: int, device) -> None:
+        """Vocabulary-wide bool mask: may this token id be dropped?
+
+        Built once per worker. On any failure the filter is DISABLED and says so
+        loudly -- this repo has lost whole runs to knobs that were silently
+        inert, so a filter that cannot be built must never look like a filter
+        that found nothing to skip.
+        """
+        self._droppable_failed = True          # until proven otherwise
+        try:
+            import string as _string
+            tok = None
+            mc = getattr(self._vllm_config, "model_config", None)
+            name = getattr(mc, "tokenizer", None) or getattr(mc, "model", None)
+            if name:
+                from transformers import AutoTokenizer
+                tok = AutoTokenizer.from_pretrained(str(name), trust_remote_code=True)
+            if tok is None:
+                raise RuntimeError("no tokenizer on vllm_config.model_config")
+
+            pieces = tok.batch_decode([[i] for i in range(vocab_size)])
+            special = set(getattr(tok, "all_special_ids", []) or [])
+            # Qwen3-VL keeps control tokens (<|vision_start|>, <|im_end|>, the
+            # think tags) outside all_special_ids, so also treat anything that
+            # decodes to a <|...|> control string as special.
+            punct = set(_string.punctuation)
+
+            mask = torch.ones(vocab_size, dtype=torch.bool)
+            n_skip = 0
+            for i, raw in enumerate(pieces):
+                drop_ok = True
+                body = raw.strip()
+                if self.skip_special_tokens and (
+                    i in special or (raw.startswith("<|") and raw.endswith("|>"))
+                ):
+                    drop_ok = False
+                elif body == "":
+                    # whitespace-only, including the bare space token that
+                    # dominated every drop observed in the 2026-08-26 run
+                    drop_ok = False
+                elif self.skip_whitespace_punct and all(c in punct for c in body):
+                    drop_ok = False
+                elif self.skip_digit_tokens and all(
+                    (c.isdigit() or c in ".,") for c in body
+                ):
+                    # a corrupted digit changes the ANSWER for a reason that has
+                    # nothing to do with reasoning quality
+                    drop_ok = False
+                elif self.skip_subword_continuation and not raw[:1].isspace():
+                    drop_ok = False
+                elif not any(c.isalpha() for c in body):
+                    # nothing word-like left to substitute
+                    drop_ok = False
+                if not drop_ok:
+                    mask[i] = False
+                    n_skip += 1
+
+            self._droppable = mask.to(device)
+            self._droppable_failed = False
+            print(
+                f"[rvrl-debug] droppable_filter pid={_PID} vocab={vocab_size} "
+                f"blocked={n_skip} ({100.0 * n_skip / max(vocab_size, 1):.1f}%) "
+                f"special={self.skip_special_tokens} ws_punct={self.skip_whitespace_punct} "
+                f"digits={self.skip_digit_tokens} "
+                f"subword_cont={self.skip_subword_continuation}",
+                flush=True,
+            )
+        except Exception as e:
+            self._droppable = None
+            print(
+                f"[rvrl-debug] droppable_filter DISABLED pid={_PID}: {type(e).__name__}: {e}. "
+                f"Exploration will drop STRUCTURAL tokens (whitespace, punctuation, "
+                f"digits) as before. This is a real degradation, not a no-op.",
+                flush=True,
+            )
+
+    def _trace_write(self, rec: dict, exempt_from_cap: bool = False) -> None:
+        """Append one record. Worker-local, never raises.
+
+        ``exempt_from_cap`` is for the periodic counter snapshots. Without it the
+        health channel dies the moment the DROP trace fills up: observed live
+        2026-08-26, arm A wrote 20,000 drop rows, hit the cap, and the counters
+        went dark 28 minutes before anyone noticed — while the trainer log stayed
+        fresh, so nothing looked wrong. The counters are the ONLY working health
+        channel (rvrl/lp_* and rvrl/drop/* are dead via `if not agg: return` at
+        fully_async_trainer.py:882), so a capped drop trace must never silence
+        them. Exempt rows also do not COUNT toward the cap.
+        """
+        if not self._trace_dir:
+            return
+        if not exempt_from_cap and self._trace_rows >= self._trace_max:
+            return
+        try:
+            if self._trace_fh is None:
+                import os as _os, json as _json  # noqa: F401
+                _os.makedirs(self._trace_dir, exist_ok=True)
+                path = _os.path.join(self._trace_dir, f"drops_pid{_os.getpid()}.jsonl")
+                self._trace_fh = open(path, "a", buffering=1)
+                print(f"[rvrl-debug] drop trace -> {path}", flush=True)
+            import json as _json
+            self._trace_fh.write(_json.dumps(rec) + "\n")
+            if exempt_from_cap:
+                return
+            self._trace_rows += 1
+            if self._trace_rows >= self._trace_max and not self._trace_warned:
+                self._trace_warned = True
+                print(
+                    f"[rvrl-debug] drop trace CAPPED at {self._trace_max} rows "
+                    f"(pid trace stops here; counts in rvrl/* are unaffected)",
+                    flush=True,
+                )
+        except Exception:
+            # Tracing must never be able to break generation.
+            self._trace_dir = ""
+
+    def _resolve_pending(self) -> None:
+        """Fill in the token the sampler actually chose after each drop.
+
+        Called at the TOP of apply(), i.e. after the sampler has run for the
+        step in which the drop was made. ``output_tok_refs[idx]`` is the live
+        list vLLM appends to, so the entry at the recorded length is the
+        replacement. Anything still unresolved is left pending for a later call.
+        """
+        if not self._pending:
+            return
+        for idx in list(self._pending.keys()):
+            rec = self._pending[idx]
+            ref = self.output_tok_refs.get(idx)
+            if ref is None:
+                self._pending.pop(idx, None)
+                continue
+            n = rec.pop("_n_out", None)
+            if n is None or len(ref) <= n:
+                rec["_n_out"] = n
+                continue
+            rec["replacement_token_id"] = int(ref[n])
+            rec["resolved"] = True
+            self._pending.pop(idx, None)
+            self._trace_write(rec)
+
+    def _write_seq_entropy(self, idx: int) -> None:
+        """Emit one per-rollout entropy row as the sequence leaves the batch.
+
+        The aggregate wave counters are already accumulated per token, so this
+        row exists for a different job: it carries the rollout's uuid, which is
+        what lets entropy be joined offline to that rollout's own reward. That
+        join is the only way to ask the question that decides the next arm --
+        whether the drops that helped sat at a different entropy from the drops
+        that hurt.
+
+        Written with ``exempt_from_cap`` and counted against its own separate
+        budget, so a saturated drop trace cannot starve it. The v5 drop trace
+        hit its 20k cap within the first hour and every later drop went
+        unrecorded; entropy rows must not inherit that failure.
+        """
+        n = int(self.ent_n[idx].item())
+        if n <= 0:
+            return
+        s = float(self.ent_sum[idx].item())
+        q = float(self.ent_sq[idx].item())
+        mean = s / n
+        var = max(q / n - mean * mean, 0.0)
+        if self._trace_dir and self._seq_rows < self._seq_trace_max:
+            self._seq_rows += 1
+            self._trace_write(
+                {
+                    "kind": "seq_entropy",
+                    "pid": _PID,
+                    "uuid": self.idx_to_meas_req.get(idx, ""),
+                    "explore": bool(self.active[idx].item()),
+                    "n_tok": n,
+                    "ent_mean": round(mean, 5),
+                    "ent_std": round(var ** 0.5, 5),
+                    "n_drops": int(self.perturb_count[idx].item()),
+                },
+                exempt_from_cap=True,
+            )
+        self.ent_sum[idx] = 0.0
+        self.ent_sq[idx] = 0.0
+        self.ent_n[idx] = 0
+        self.post_left[idx] = 0
+        self.measure[idx] = False
+        self.idx_to_meas_req.pop(idx, None)
 
     def update_state(self, batch_update: Optional[BatchUpdate]) -> None:
         if batch_update is None:
@@ -233,9 +823,47 @@ class EntropyDropoutLP(LogitsProcessor):
                 finished_perturb_sum += pc
                 if pc >= self.cap:
                     finished_cap_hit += 1
+            # v4: last chance to resolve a pending drop for this slot -- the
+            # live token list is about to be released. If the drop was the very
+            # last step the replacement may exist; otherwise record it unresolved
+            # so the trace never silently loses a drop.
+            if idx in self._pending:
+                try:
+                    _rec = self._pending.pop(idx)
+                    _ref = self.output_tok_refs.get(idx)
+                    _n = _rec.pop("_n_out", None)
+                    if _ref is not None and _n is not None and len(_ref) > _n:
+                        _rec["replacement_token_id"] = int(_ref[_n])
+                        _rec["resolved"] = True
+                    self._trace_write(_rec)
+                except Exception:
+                    pass
+            # v6: the sequence is finished, so its entropy accumulators are
+            # final. Do this BEFORE active/measure are cleared -- the row
+            # records which wave the rollout belonged to.
+            if self.measure_entropy:
+                try:
+                    if bool(self.measure[idx].item()):
+                        self._write_seq_entropy(idx)
+                except Exception:
+                    pass
             self.active[idx] = False
             self.inside_think[idx] = False
             self.output_tok_refs.pop(idx, None)
+            # v5: the request is leaving the batch, so its position list is
+            # final. Publish it where the SERVER process can read it -- this is
+            # the only moment we know the list is complete, and the server
+            # finalizes the request immediately after this engine step. Flushing
+            # once per request (not per token) keeps this to one small write.
+            _uuid_done = self.idx_to_req.get(idx)
+            if _uuid_done:
+                try:
+                    with _DROPPED_POSITIONS_LOCK:
+                        _pos_done = _DROPPED_POSITIONS.pop(_uuid_done, [])
+                    if _pos_done:
+                        _ipc_publish(_uuid_done, _pos_done)
+                except Exception:
+                    pass
             # v2: drop the slot->uuid binding; the dropped-positions list in
             # _DROPPED_POSITIONS stays alive until the consumer pops it.
             self.idx_to_req.pop(idx, None)
@@ -268,12 +896,46 @@ class EntropyDropoutLP(LogitsProcessor):
                     flush=True,
                 )
 
+            # v6: measurement tracks a SUPERSET of the perturbed rows. Wave-1
+            # anchors carry `rvrl_measure` (never `rvrl_exploration`), so they
+            # are measured and never dropped -- they are the control arm.
+            # A SEPARATE uuid map is used deliberately: reusing idx_to_req would
+            # put anchor uuids on the drop-mask IPC path, and that path decides
+            # which tokens get excluded from the loss.
+            if self.measure_entropy and extra is not None:
+                _is_meas = bool(
+                    extra.get("rvrl_measure", False) or extra.get("rvrl_exploration", False)
+                )
+                self.measure[idx] = _is_meas
+                self.ent_sum[idx] = 0.0
+                self.ent_sq[idx] = 0.0
+                self.ent_n[idx] = 0
+                self.post_left[idx] = 0
+                if _is_meas:
+                    _mu = extra.get("rvrl_req_uuid")
+                    if _mu:
+                        self.idx_to_meas_req[idx] = str(_mu)
+                    else:
+                        self.idx_to_meas_req.pop(idx, None)
+                else:
+                    self.idx_to_meas_req.pop(idx, None)
+
             if is_explore:
                 self.active[idx] = True
-                self.inside_think[idx] = False
+                # Generation starts INSIDE the think region when the prompt was
+                # prefilled with the opening tag (VERL_THINK_PREFILL=1). In that
+                # case the model never emits think_open itself, so the watcher in
+                # apply() below would never flip this True and the region gate
+                # would reject every candidate -- exploration silently becomes a
+                # permanent no-op. Observed 2026-08-25: 0 drops in 3,072 rollouts
+                # with the strategy selecting prompts correctly the whole time.
+                # The think_close watcher still applies, so drops stop at </think>
+                # and never reach the answer.
+                self.inside_think[idx] = self.think_prefilled
                 self.perturb_count[idx] = 0
                 self.pos_count[idx] = 0
                 self.output_tok_refs[idx] = output_tok_ids
+                self._pending.pop(idx, None)   # v4: never inherit a stale drop
                 # v2: bind slot -> per-request UUID for the side-channel table.
                 req_uuid = extra.get("rvrl_req_uuid") if extra is not None else None
                 if req_uuid:
@@ -285,13 +947,27 @@ class EntropyDropoutLP(LogitsProcessor):
                 self.inside_think[idx] = False
                 self.output_tok_refs.pop(idx, None)
                 self.idx_to_req.pop(idx, None)
+                self._pending.pop(idx, None)   # v4
 
         for a, b, direct in batch_update.moved:
             if direct == MoveDirectionality.SWAP:
-                for t in (self.active, self.inside_think, self.perturb_count, self.pos_count):
+                # v6: the entropy accumulators are per-SLOT, so they must ride
+                # along with every slot move exactly like perturb_count does.
+                # Omitting them would silently attribute one rollout's entropy
+                # to another whenever vLLM reshuffles the batch.
+                for t in (
+                    self.active, self.inside_think, self.perturb_count, self.pos_count,
+                    self.measure, self.ent_sum, self.ent_sq, self.ent_n, self.post_left,
+                ):
                     tmp = t[a].clone()
                     t[a] = t[b]
                     t[b] = tmp
+                ma = self.idx_to_meas_req.pop(a, None)
+                mb = self.idx_to_meas_req.pop(b, None)
+                if ma is not None:
+                    self.idx_to_meas_req[b] = ma
+                if mb is not None:
+                    self.idx_to_meas_req[a] = mb
                 ra = self.output_tok_refs.pop(a, None)
                 rb = self.output_tok_refs.pop(b, None)
                 if ra is not None:
@@ -305,11 +981,34 @@ class EntropyDropoutLP(LogitsProcessor):
                     self.idx_to_req[b] = ua
                 if ub is not None:
                     self.idx_to_req[a] = ub
+                # v4: mirror _pending swap
+                pa = self._pending.pop(a, None)
+                pb = self._pending.pop(b, None)
+                if pa is not None:
+                    self._pending[b] = pa
+                if pb is not None:
+                    self._pending[a] = pb
             else:
                 self.active[b] = self.active[a]
                 self.inside_think[b] = self.inside_think[a]
                 self.perturb_count[b] = self.perturb_count[a]
                 self.pos_count[b] = self.pos_count[a]
+                # v6: mirror the entropy accumulators on the unidirectional move.
+                self.measure[b] = self.measure[a]
+                self.ent_sum[b] = self.ent_sum[a]
+                self.ent_sq[b] = self.ent_sq[a]
+                self.ent_n[b] = self.ent_n[a]
+                self.post_left[b] = self.post_left[a]
+                self.measure[a] = False
+                self.ent_sum[a] = 0.0
+                self.ent_sq[a] = 0.0
+                self.ent_n[a] = 0
+                self.post_left[a] = 0
+                _ma = self.idx_to_meas_req.pop(a, None)
+                if _ma is not None:
+                    self.idx_to_meas_req[b] = _ma
+                else:
+                    self.idx_to_meas_req.pop(b, None)
                 self.active[a] = False
                 self.inside_think[a] = False
                 ra = self.output_tok_refs.pop(a, None)
@@ -323,9 +1022,131 @@ class EntropyDropoutLP(LogitsProcessor):
                     self.idx_to_req[b] = ua
                 else:
                     self.idx_to_req.pop(b, None)
+                # v4: mirror _pending unidirectional move
+                pa = self._pending.pop(a, None)
+                if pa is not None:
+                    self._pending[b] = pa
+                else:
+                    self._pending.pop(b, None)
+
+    # ---- v6 entropy instrumentation --------------------------------------
+    def _measure_entropy(self, logits: torch.Tensor, B: int):
+        """Accumulate per-token policy entropy for every tracked row.
+
+        Returns ``(probs, ent)`` so ``apply`` reuses both instead of paying for
+        a second softmax and a second entropy pass at the drop sites.
+
+        Entropy uses the numerically stable identity
+        ``H = logsumexp(z) - sum(softmax(z) * z)`` -- the same form verl already
+        uses in ``verl.utils.torch_functional.entropy_from_logits``. The added
+        cost over the softmax we compute anyway is one logsumexp and one
+        multiply-reduce over the B x V logits: at B=64, V=152k that is ~40 MB of
+        traffic against a decode step that already costs an 8B forward pass.
+
+        Two host syncs per call, not ten: every scalar is packed into one stacked
+        tensor and both histograms into one bincount. Boolean indexing is avoided
+        throughout (``x[mask]`` forces its own sync via nonzero) in favour of
+        multiply-by-mask, and unmeasured rows are routed to a discard bucket
+        rather than filtered out.
+
+        Measured BEFORE any mask is applied, so a wave-2 row reports the entropy
+        the policy actually had at that position rather than the entropy of what
+        we left behind. The post-mask quantity is exact in closed form at the
+        drop site, so it needs no second pass at all.
+        """
+        probs = torch.softmax(logits, dim=-1)
+        ent = (torch.logsumexp(logits, dim=-1) - (probs * logits).sum(dim=-1))
+        ent = ent.float().clamp_min_(0.0)
+
+        meas = self.measure[:B]
+        expl = meas & self.active[:B]          # wave 2: perturbed
+        anch = meas & (~self.active[:B])       # wave 1: clean control
+
+        m_e = expl.to(ent.dtype)
+        m_a = anch.to(ent.dtype)
+        ent_sq = ent * ent
+
+        # Per-sequence running totals; folded into the wave counters on removal
+        # and written per-rollout so entropy can be joined to that rollout's own
+        # reward offline.
+        m_all = meas.to(ent.dtype)
+        self.ent_sum[:B] += ent * m_all
+        self.ent_sq[:B] += ent_sq * m_all
+        self.ent_n[:B] += meas.to(torch.int32)
+
+        # Post-drop observation window: entropy over the W tokens FOLLOWING a
+        # drop. This is what separates "the perturbation opened the trajectory
+        # up" from "the model absorbed it within one token", and neither the
+        # drop-site entropy nor the sequence mean can distinguish those.
+        if self._post_win > 0:
+            inwin = self.post_left[:B] > 0
+            m_w = inwin.to(ent.dtype)
+            self.post_left[:B] = (
+                self.post_left[:B] - inwin.to(torch.int32)
+            ).clamp_min_(0)
+        else:
+            m_w = torch.zeros_like(m_e)
+
+        stats = torch.stack([
+            (ent * m_e).sum(), (ent_sq * m_e).sum(), m_e.sum(),
+            (ent * m_a).sum(), (ent_sq * m_a).sum(), m_a.sum(),
+            (ent * m_w).sum(), m_w.sum(),
+        ])
+
+        # One bincount for both waves: shift explore rows into the upper half of
+        # the bucket range, and send unmeasured rows to a trailing discard bin.
+        b = torch.bucketize(ent, self._ent_edges)
+        b = b + expl.to(torch.int64) * _ENT_HIST_NBIN
+        b = torch.where(meas, b, torch.full_like(b, 2 * _ENT_HIST_NBIN))
+        hist = torch.bincount(b, minlength=2 * _ENT_HIST_NBIN + 1)
+
+        sv = stats.detach().to("cpu").tolist()          # sync 1
+        hv = hist.detach().to("cpu").tolist()           # sync 2
+
+        with _LP_COUNTERS_LOCK:
+            _LP_COUNTERS["ent_tok_sum_explore"] += sv[0]
+            _LP_COUNTERS["ent_tok_sq_explore"] += sv[1]
+            _LP_COUNTERS["ent_tok_n_explore"] += int(sv[2])
+            _LP_COUNTERS["ent_tok_sum_anchor"] += sv[3]
+            _LP_COUNTERS["ent_tok_sq_anchor"] += sv[4]
+            _LP_COUNTERS["ent_tok_n_anchor"] += int(sv[5])
+            _LP_COUNTERS["post_drop_ent_sum"] += sv[6]
+            _LP_COUNTERS["post_drop_ent_n"] += int(sv[7])
+            _ha = _LP_COUNTERS["ent_hist_anchor"]
+            _he = _LP_COUNTERS["ent_hist_explore"]
+            for _b in range(_ENT_HIST_NBIN):
+                _ha[_b] += int(hv[_b])
+                _he[_b] += int(hv[_ENT_HIST_NBIN + _b])
+        return probs, ent
 
     def apply(self, logits: torch.Tensor) -> torch.Tensor:
+
+        # v4: the sampler has now run for the step in which any pending drop
+        # was made, so the replacement token is readable. Do this FIRST, before
+        # any early return below, or drops made on the last active step never
+        # get their replacement.
+        if self._pending:
+            try:
+                self._resolve_pending()
+            except Exception:
+                pass
         B = logits.size(0)
+
+        # v6: entropy measurement runs BEFORE the n_active early-return. Wave-1
+        # anchors are by construction NOT active, so returning first would
+        # measure the treatment arm against no control at all -- which is the
+        # comparison the instrumentation exists for.
+        probs = None
+        ent_all = None
+        if self.measure_entropy:
+            self._meas_n += 1
+            if self._meas_n % self._ent_stride == 0:
+                try:
+                    probs, ent_all = self._measure_entropy(logits, B)
+                except Exception:
+                    # Instrumentation must never be able to break generation.
+                    probs, ent_all = None, None
+
         active_slice = self.active[:B]
         n_active = int(active_slice.sum().item())
         if n_active == 0:
@@ -350,6 +1171,25 @@ class EntropyDropoutLP(LogitsProcessor):
                 _LP_COUNTERS["active_positions"] += n_active
         except Exception:
             pass
+
+        # v5: periodic counter snapshot into the trace file (see _apply_n note).
+        self._apply_n += 1
+        if self._trace_dir and self._counter_every > 0 and (
+            self._apply_n % self._counter_every == 0
+        ):
+            try:
+                import copy as _copy
+                with _LP_COUNTERS_LOCK:
+                    _snap = _copy.deepcopy(_LP_COUNTERS)
+                _snap["kind"] = "counters"
+                _snap["apply_n"] = self._apply_n
+                _snap["pid"] = _PID
+                # Written through the same handle as the drop rows but NOT
+                # counted against drop_trace_max_rows, AND not silenced by it --
+                # a capped drop trace must not also blind the health check.
+                self._trace_write(_snap, exempt_from_cap=True)
+            except Exception:
+                pass
 
         if self.restrict_think and self.output_tok_refs:
             for idx, toks in self.output_tok_refs.items():
@@ -395,8 +1235,15 @@ class EntropyDropoutLP(LogitsProcessor):
         if not gate.any():
             return logits
 
-        probs = torch.softmax(logits, dim=-1)
-        top_probs, top_idx = torch.topk(probs, self.drop_top_k, dim=-1)
+        # v6: reuse the softmax already computed by the entropy measurement.
+        if probs is None:
+            probs = torch.softmax(logits, dim=-1)
+        # Take ONE more than we drop: column ``drop_top_k`` is the best token
+        # that SURVIVES the mask, i.e. where the sampler gets pushed. Needed for
+        # the forced log-prob penalty. Masking below still slices [:drop_top_k],
+        # so widening the topk changes nothing about which tokens are dropped.
+        _k_probe = min(self.drop_top_k + 1, probs.size(-1))
+        top_probs, top_idx = torch.topk(probs, _k_probe, dim=-1)
 
         top1_prob = top_probs[:, 0]
         if self.trigger_mode == "band":
@@ -409,6 +1256,24 @@ class EntropyDropoutLP(LogitsProcessor):
         if self.restrict_think:
             top1 = top_idx[:, 0]
             trigger = trigger & (top1 != self.think_open) & (top1 != self.think_close)
+
+        # v5: reject positions whose top-1 token carries no branch. Confidence
+        # says WHERE the model is locked in; this says whether the locked-in
+        # token is a real lexical choice or just structure. Both gates are
+        # needed -- tau alone selects whitespace, because whitespace is the most
+        # predictable thing in any sequence.
+        if self._filter_on and not self._droppable_failed and self._droppable is None:
+            self._build_droppable(int(logits.size(-1)), logits.device)
+        if self._droppable is not None:
+            _before = int(trigger.sum().item())
+            trigger = trigger & self._droppable[top_idx[:, 0]]
+            _after = int(trigger.sum().item())
+            if _before != _after:
+                try:
+                    with _LP_COUNTERS_LOCK:
+                        _LP_COUNTERS["skipped_undroppable_token"] += (_before - _after)
+                except Exception:
+                    pass
 
         n_trigger = int(trigger.sum().item())
         if n_trigger == 0:
@@ -425,14 +1290,172 @@ class EntropyDropoutLP(LogitsProcessor):
         n_perturb = int(rows.numel())
 
         try:
+            trig_top1_sum = float(top1_prob[trigger].sum().item()) if n_trigger else 0.0
             with _LP_COUNTERS_LOCK:
                 _LP_COUNTERS["triggered"] += n_trigger
                 _LP_COUNTERS["perturbed"] += n_perturb
+                _LP_COUNTERS["trigger_top1_prob_sum"] += trig_top1_sum
         except Exception:
             pass
 
         if n_perturb == 0:
             return logits
+
+        # ---- v3 drop statistics ------------------------------------------
+        # Computed BEFORE the mask is applied, while ``probs`` still holds the
+        # original policy distribution. All sums are over perturbed rows only.
+        drop_detail = None
+        try:
+            _p = top_probs[rows]                      # (n_perturb, _k_probe)
+            _dropped_p = _p[:, : self.drop_top_k]     # what we remove
+            _top1_p = _p[:, 0].clamp_min(1e-12)
+            _mass = _dropped_p.sum(dim=-1)
+            if _k_probe > self.drop_top_k:
+                _ru_p = _p[:, self.drop_top_k].clamp_min(1e-12)
+            else:
+                _ru_p = torch.full_like(_top1_p, 1e-12)
+            _top1_logp = _top1_p.log()
+            _ru_logp = _ru_p.log()
+
+            _ent_sum = 0.0
+            _ent_n = 0
+            _ent_vec = None
+            if ent_all is not None:
+                # v6: the whole-batch measurement already produced H at every
+                # row, so the drop sites are a free gather rather than a second
+                # full-vocab reduction over the perturbed rows.
+                _ent_vec = ent_all[rows]
+                _ent_sum = float(_ent_vec.sum().item())
+                _ent_n = int(_ent_vec.numel())
+            elif self.record_details and self.record_entropy:
+                _pr = probs[rows]
+                _ent_vec = -(_pr * _pr.clamp_min(1e-12).log()).sum(dim=-1)
+                _ent_sum = float(_ent_vec.sum().item())
+                _ent_n = int(_ent_vec.numel())
+
+            # ---- v6: what the sampler ACTUALLY faces after the mask --------
+            # SCOPE: this block follows `record_entropy`, NOT `measure_entropy`.
+            # H_post is an exact algebraic transform of an H we have already
+            # paid for, so it costs nothing extra and there is no reason to
+            # withhold it from runs that record drop entropy but decline the
+            # per-token measurement. `measure_entropy` gates the thing that
+            # actually costs something: measuring every row on every step.
+            # Masking the top-k and renormalising is an exact transform of the
+            # distribution we just measured, so H_post needs no second softmax:
+            #     H_post = (H + sum_{dropped} p ln p) / (1 - M) + ln(1 - M)
+            # with M the removed mass. This is the quantity the trigger cannot
+            # see. On v5's 320k drops, H_orig 0.48 nats -> H_post 1.07 nats on
+            # average, but 22% of drops land under 0.35 nats (a forced rank-2
+            # substitution with no branch left) while 48% land above 1.0 nats
+            # (a genuine fork). Those two populations are opposite interventions
+            # reported as one number.
+            _hpost_v = None
+            if _ent_vec is not None:
+                _keep = (1.0 - _mass).clamp_min(1e-6)
+                _dplogp = (
+                    _dropped_p * _dropped_p.clamp_min(1e-12).log()
+                ).sum(dim=-1)
+                _hpost_v = (
+                    (_ent_vec + _dplogp) / _keep + _keep.log()
+                ).clamp_min(0.0)
+                # Runner-up's share of ALL surviving mass. ~1 = clean binary
+                # fork, ~0 = diffuse tail. This is the axis p_top1 is blind to.
+                _resid_conc = (_ru_p / _keep).clamp(0.0, 1.0)
+                _hp_stats = torch.stack([
+                    _hpost_v.sum(),
+                    (_hpost_v * _hpost_v).sum(),
+                    (_hpost_v - _ent_vec).sum(),
+                    _resid_conc.sum(),
+                    (_hpost_v < 0.35).to(_hpost_v.dtype).sum(),
+                    (_hpost_v > 1.00).to(_hpost_v.dtype).sum(),
+                ]).detach().to("cpu").tolist()
+                with _LP_COUNTERS_LOCK:
+                    _LP_COUNTERS["drop_H_post_sum"] += _hp_stats[0]
+                    _LP_COUNTERS["drop_H_post_sq_sum"] += _hp_stats[1]
+                    _LP_COUNTERS["drop_dH_sum"] += _hp_stats[2]
+                    _LP_COUNTERS["drop_resid_conc_sum"] += _hp_stats[3]
+                    _LP_COUNTERS["drop_H_post_near_forced"] += int(_hp_stats[4])
+                    _LP_COUNTERS["drop_H_post_open"] += int(_hp_stats[5])
+                    _LP_COUNTERS["drop_H_post_n"] += _ent_n
+
+            _hist = torch.bincount(
+                (_p[:, 0] * 10).clamp_(0, 9).to(torch.int64), minlength=10
+            ).tolist()
+
+            with _LP_COUNTERS_LOCK:
+                _LP_COUNTERS["dropped_logp_sum"] += float(_top1_logp.sum().item())
+                _LP_COUNTERS["dropped_prob_sum"] += float(_p[:, 0].sum().item())
+                _LP_COUNTERS["dropped_mass_sum"] += float(_mass.sum().item())
+                _LP_COUNTERS["runner_up_logp_sum"] += float(_ru_logp.sum().item())
+                _LP_COUNTERS["forced_logp_delta_sum"] += float(
+                    (_top1_logp - _ru_logp).sum().item()
+                )
+                _LP_COUNTERS["dropped_entropy_sum"] += _ent_sum
+                _LP_COUNTERS["dropped_entropy_n"] += _ent_n
+                _h = _LP_COUNTERS["drop_top1_hist"]
+                for _b in range(10):
+                    _h[_b] += int(_hist[_b])
+
+            if self.record_details and self.idx_to_req:
+                # One host sync for the whole block, then plain Python lists.
+                drop_detail = {
+                    "tok": top_idx[rows, 0].detach().to("cpu").tolist(),
+                    "logp": _top1_logp.detach().to("cpu").tolist(),
+                    "ru_logp": _ru_logp.detach().to("cpu").tolist(),
+                    "mass": _mass.detach().to("cpu").tolist(),
+                    "ent": (
+                        _ent_vec.detach().to("cpu").tolist()
+                        if _ent_vec is not None
+                        else [float("nan")] * n_perturb
+                    ),
+                    "h_post": (
+                        _hpost_v.detach().to("cpu").tolist()
+                        if _hpost_v is not None
+                        else [float("nan")] * n_perturb
+                    ),
+                }
+                if self.detail_topn > 0:
+                    _n = min(self.detail_topn, probs.size(-1))
+                    _tp, _ti = torch.topk(probs[rows], _n, dim=-1)
+                    drop_detail["topn_tok"] = _ti.detach().to("cpu").tolist()
+                    drop_detail["topn_logp"] = (
+                        _tp.clamp_min(1e-12).log().detach().to("cpu").tolist()
+                    )
+        except Exception:
+            # Metrics must never be able to break generation.
+            drop_detail = None
+
+        # ---- v4: stash one pending record per perturbed row ---------------
+        # The replacement is resolved on the NEXT apply() call (see
+        # _resolve_pending). Recording n_out here is what makes that join exact.
+        if self._trace_dir and drop_detail is not None:
+            try:
+                _rows_l = rows.detach().to("cpu").tolist()
+                for _i, _idx in enumerate(_rows_l):
+                    _ref = self.output_tok_refs.get(int(_idx))
+                    if _ref is None:
+                        continue
+                    self._pending[int(_idx)] = {
+                        "pid": _PID,
+                        "uuid": self.idx_to_req.get(int(_idx), ""),
+                        "gen_pos": len(_ref),
+                        "dropped_token_id": int(drop_detail["tok"][_i]),
+                        "dropped_logp": round(float(drop_detail["logp"][_i]), 5),
+                        "dropped_prob": round(float(__import__("math").exp(drop_detail["logp"][_i])), 5),
+                        "runner_up_logp": round(float(drop_detail["ru_logp"][_i]), 5),
+                        "mass_removed": round(float(drop_detail["mass"][_i]), 5),
+                        "entropy": round(float(drop_detail["ent"][_i]), 5),
+                        "entropy_post_mask": round(float(drop_detail["h_post"][_i]), 5),
+                        "topn_tok": drop_detail.get("topn_tok", [[]])[_i]
+                                    if "topn_tok" in drop_detail else [],
+                        "topn_logp": [round(float(x), 4) for x in drop_detail["topn_logp"][_i]]
+                                     if "topn_logp" in drop_detail else [],
+                        "replacement_token_id": None,
+                        "resolved": False,
+                        "_n_out": len(_ref),
+                    }
+            except Exception:
+                pass
 
         global _RVRL_DEBUG_FIRST_PERTURB_PRINTED
         if not _RVRL_DEBUG_FIRST_PERTURB_PRINTED:
@@ -448,6 +1471,11 @@ class EntropyDropoutLP(LogitsProcessor):
 
         logits[rows.unsqueeze(1), top_idx[rows, : self.drop_top_k]] = float("-inf")
         self.perturb_count[rows] += 1
+        # v6: open the post-drop observation window on these rows. Entropy over
+        # the next W tokens is what tells us whether the perturbation persisted
+        # or the model snapped straight back onto its original trajectory.
+        if self.measure_entropy and self._post_win > 0:
+            self.post_left[rows] = self._post_win
 
         # v2: record dropped-token positions for downstream loss masking.
         # The position recorded is the 1-indexed response position (matches
@@ -463,4 +1491,39 @@ class EntropyDropoutLP(LogitsProcessor):
                     uuid = self.idx_to_req.get(int(r))
                     if uuid:
                         _DROPPED_POSITIONS.setdefault(uuid, []).append(int(p) - 1)
+
+            # v3: mirror the per-drop analysis rows into the SEPARATE details
+            # table, keyed identically. Positions here are the same 0-indexed
+            # response positions written above, so the two tables always join.
+            if drop_detail is not None:
+                with _DROPPED_DETAILS_LOCK:
+                    # Bound the table. Every parameter sync calls abort_replicas(),
+                    # which kills in-flight requests whose UUIDs are then never
+                    # consumed -- without this the orphans accumulate for the
+                    # whole run. Oldest-first eviction; insertion order is dict
+                    # order in py3.7+.
+                    if len(_DROPPED_DETAILS) > _DETAILS_TABLE_MAX:
+                        for _stale in list(_DROPPED_DETAILS)[: len(_DROPPED_DETAILS) // 4]:
+                            _DROPPED_DETAILS.pop(_stale, None)
+                    for _i, (r, p) in enumerate(zip(rows_cpu, pos_at_drop)):
+                        uuid = self.idx_to_req.get(int(r))
+                        if not uuid:
+                            continue
+                        rec = _DROPPED_DETAILS.setdefault(
+                            uuid,
+                            {k: [] for k in ("pos", "tok", "logp", "ru_logp", "mass", "ent")},
+                        )
+                        if len(rec["pos"]) >= self.detail_cap:
+                            continue
+                        rec["pos"].append(int(p) - 1)
+                        rec["tok"].append(int(drop_detail["tok"][_i]))
+                        rec["logp"].append(float(drop_detail["logp"][_i]))
+                        rec["ru_logp"].append(float(drop_detail["ru_logp"][_i]))
+                        rec["mass"].append(float(drop_detail["mass"][_i]))
+                        rec["ent"].append(float(drop_detail["ent"][_i]))
+                        if "topn_tok" in drop_detail:
+                            rec.setdefault("topn_tok", []).append(drop_detail["topn_tok"][_i])
+                            rec.setdefault("topn_logp", []).append(
+                                [float(x) for x in drop_detail["topn_logp"][_i]]
+                            )
         return logits

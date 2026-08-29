@@ -598,6 +598,26 @@ class AgentLoopWorker:
             and not validate
             and len(batch) >= 2
         )
+        # --- rollout-group affinity key (throughput only, 2026-08-22) --------------
+        # All n rollouts of one prompt share a byte-identical multimodal prefix. vLLM
+        # can reuse it -- APC hashes the pixels into the block key
+        # (v1/core/kv_cache_utils.py:486) and EncoderCacheManager shares the ViT output
+        # across requests -- but ONLY if the requests land on the same engine.
+        # AsyncLLMServerManager routes sticky on request_id and otherwise least-loaded
+        # (workers/rollout/llm_server.py:75-91), and single_turn_agent_loop used to pass
+        # a fresh uuid4 per rollout, so a group was scattered over every replica and the
+        # 140-frame vision encode + 4,187-token prefill ran n times instead of once.
+        # It also blew the encoder cache: 16 concurrent DISTINCT videos per replica
+        # against a budget of max_num_batched_tokens (21,760 ~= 5 videos).
+        #
+        # gen_prompt_bsz=1 on the fully-async path means one batch IS one prompt's n
+        # rollouts, so rvrl_prompt_ordinal (stamped in FullyAsyncRollouter._feed_samples)
+        # uniquely identifies the group. sample_index cannot be used: the curated
+        # parquets never write extra_info.index, so it is always 0 (see :557-559).
+        # Falls back to None -> each loop keeps its own uuid4, i.e. the old behaviour.
+        _ord = batch.meta_info.get("rvrl_prompt_ordinal")
+        rvrl_group_key = None if _ord is None or int(_ord) < 0 else f"grp-{int(_ord)}"
+
         if two_wave:
             outputs = await self._dispatch_two_wave(
                 batch,
@@ -607,6 +627,7 @@ class AgentLoopWorker:
                 per_sample_do_sample,
                 config,
                 validate,
+                rvrl_group_key=rvrl_group_key,
             )
         else:
             tasks = []
@@ -614,6 +635,8 @@ class AgentLoopWorker:
             for i in range(len(batch)):
                 trace_this_sample = i in traced_indices
                 kwargs = {k: v[i] for k, v in batch.non_tensor_batch.items() if k != "__do_sample__"}
+                if rvrl_group_key is not None:
+                    kwargs["rvrl_group_key"] = rvrl_group_key
                 sample_sampling_params = dict(sampling_params)
                 if not validate and per_sample_do_sample is not None and not bool(per_sample_do_sample[i]):
                     apply_greedy_sampling_params(sample_sampling_params)
@@ -665,6 +688,7 @@ class AgentLoopWorker:
         per_sample_do_sample,
         config,
         validate: bool,
+        rvrl_group_key=None,
     ) -> list:
         """Two-wave variance-targeted exploration for one prompt's n rollouts.
 
@@ -685,6 +709,8 @@ class AgentLoopWorker:
         def make_task(i: int, allow_explore: bool):
             trace_this_sample = i in traced_indices
             kwargs = {k: v[i] for k, v in batch.non_tensor_batch.items() if k != "__do_sample__"}
+            if rvrl_group_key is not None:
+                kwargs["rvrl_group_key"] = rvrl_group_key
             sample_sampling_params = dict(sampling_params)
             if not validate and per_sample_do_sample is not None and not bool(per_sample_do_sample[i]):
                 # Replicate apply_greedy_sampling_params (nested in generate_sequences).
@@ -700,6 +726,20 @@ class AgentLoopWorker:
                     **existing,
                     "rvrl_exploration": True,
                     "rvrl_req_uuid": rvrl_uuid,
+                }
+            elif getattr(config.exploration, "measure_entropy", False):
+                # v6: mark the UNPERTURBED rollouts for entropy measurement only.
+                # `rvrl_measure` is deliberately a different key from
+                # `rvrl_exploration`: the logits processor keys its drop decision
+                # solely on the latter, so a measured anchor can never be
+                # perturbed no matter how this stamp evolves. Without this the
+                # entropy of exploration would have no control arm to be
+                # compared against.
+                existing = sample_sampling_params.get("extra_args") or {}
+                sample_sampling_params["extra_args"] = {
+                    **existing,
+                    "rvrl_measure": True,
+                    "rvrl_req_uuid": str(uuid4()),
                 }
             return asyncio.create_task(
                 self._run_agent_loop(sample_sampling_params, trajectory_info[i], trace=trace_this_sample, **kwargs)
